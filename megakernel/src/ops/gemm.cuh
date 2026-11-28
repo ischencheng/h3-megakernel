@@ -4,6 +4,9 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 
 #pragma once
 #include "../h3.cuh"
+#include <cute/arch/mma_sm120.hpp> // NVFP4 block-scaled mma.sync
+
+using fp4_mma = cute::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
 struct GemmOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_GEMM;
@@ -69,6 +72,9 @@ struct GemmOp : megakernel::NoOp<config> {
             const int wm = 32 * (w % 4), wn = 64 * (w / 4); // this warp's first A row and first B row
             uint32_t a[2][4], b[8][2]; // one K-step of fragments, 8 fp4 per register
             uint32_t sfa[2], sfb[8]; // one K-step of scale fragments, 4 e4m3 per register
+            // accumulators for the 32x64 piece: acc[m][n] is a 16x8 block
+            // [0], [1]: row gid, cols 2*tid, +1; [2], [3]: row gid + 8, same cols
+            float acc[2][8][4] = {};
             for (int i = 0; i < NUM_CHUNKS; i++) {
                 const int slot = i % INPUT_PAGES;
                 const int page_id = s.pid(slot);
@@ -107,6 +113,19 @@ struct GemmOp : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
                 if (i >= NUM_CHUNKS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
+
+                // acc += a * b^T with block scales
+                // m 
+                #pragma unroll
+                for (int m = 0; m < 2; m++)
+                    #pragma unroll
+                    for (int n = 0; n < 8; n++) {
+                        float *d = acc[m][n];
+                        /* fused multiply add cute instruction */
+                        /* 1-4 output, 5-8 A, 9-10 B, 11-14 accumulator, 15 A scales, 16 B scales*/
+                        fp4_mma::fma(d[0], d[1], d[2], d[3], a[m][0], a[m][1], a[m][2], a[m][3], b[n][0], b[n][1],
+                                     d[0], d[1], d[2], d[3], sfa[m], sfb[n]);
+                    }
             }
         }
     };
