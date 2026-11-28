@@ -116,3 +116,26 @@ class NormModQuant(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_GEMM = 4  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class Gemm(Instruction):
+    """GemmOp: one 128x128 tile of C = A @ B.T, A = packed, B = w_packed (NVFP4)"""
+
+    row_tile: int    # s.instruction()[1]: 128-row tile of A / C
+    col_tile: int    # s.instruction()[2]: 128-row tile of B = 128-col tile of C
+    alpha_bits: int  # s.instruction()[3]: float32 bits of 1 / (gsf_A * gsf_B)
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0

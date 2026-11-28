@@ -14,6 +14,7 @@ using config = megakernel::default_config;
 #define OPCODE_TEST 1
 #define OPCODE_ADD_ONE 2 // for writing with add_one
 #define OPCODE_NORM_MOD_QUANT 3
+#define OPCODE_GEMM 4
 
 // constants for h3 architecture
 
@@ -55,7 +56,8 @@ struct globals_t {
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
- 
+    using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
+
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
     instruction_layout instructions; // [num_sms, num_instructions, INSTRUCTION_WIDTH]
@@ -70,6 +72,9 @@ struct globals_t {
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
     scales_t scales; // output for norm mod quant op
+    packed_t w_packed; // W_qkv fp4 info
+    scales_t w_scales; // W_qkv scale factors for dequantization
+    gemm_out_t gemm_out; // GEMM output
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x

@@ -30,5 +30,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::adaln_table,
         &globals_t::adaln_index,
         &globals_t::packed,
-        &globals_t::scales);
+        &globals_t::scales,
+        &globals_t::w_packed,
+        &globals_t::w_scales,
+        &globals_t::gemm_out);
 }
