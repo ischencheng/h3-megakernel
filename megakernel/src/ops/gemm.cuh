@@ -68,6 +68,7 @@ struct GemmOp : megakernel::NoOp<config> {
             const int gid = lane / 4, tid = lane % 4;
             const int wm = 32 * (w % 4), wn = 64 * (w / 4); // this warp's first A row and first B row
             uint32_t a[2][4], b[8][2]; // one K-step of fragments, 8 fp4 per register
+            uint32_t sfa[2], sfb[8]; // one K-step of scale fragments, 4 e4m3 per register
             for (int i = 0; i < NUM_CHUNKS; i++) {
                 const int slot = i % INPUT_PAGES;
                 const int page_id = s.pid(slot);
@@ -87,7 +88,21 @@ struct GemmOp : megakernel::NoOp<config> {
                     #pragma unroll
                     for (int h = 0; h < 2; h++)
                         b[n][h] = *reinterpret_cast<uint32_t *>(bt.idx(bt.data, make_int2(wn + 8 * n + gid, 16 * h + 4 * tid)));
-                    
+
+                // scales - one uint32 per mma (byte j scales k = 16j..16j+15)
+                // 128x4 swizzle with 4 bytes together at  (r%32)*16 + (r/32)*4
+                // CuTe SFALayout (mma_traits_sm120.hpp:158): lane holds A row gid + 8 * (lane % 2); SFBLayout: B row gid
+                #pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    const int r = wm + 16 * m + gid + 8 * (lane % 2);
+                    sfa[m] = *reinterpret_cast<uint32_t *>(page + 8192 + (r % 32) * 16 + (r / 32) * 4);
+                }
+                #pragma unroll
+                for (int n = 0; n < 8; n++) {
+                    const int r = wn + 8 * n + gid;
+                    sfb[n] = *reinterpret_cast<uint32_t *>(page + 8704 + (r % 32) * 16 + (r / 32) * 4);
+                }
+
                 /* sync to indicate data has been read from all threads */
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
