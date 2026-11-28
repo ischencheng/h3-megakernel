@@ -58,4 +58,41 @@ struct GemmOp : megakernel::NoOp<config> {
             }
         }
     };
+
+    // 32x64 per each of the 8 consumer warps 
+    struct consumer {
+        template <typename globals>
+        static __device__ void run(const globals &g, megakernel::state<config> &s) {
+            using tile_t = kittens::st_fp8e4m3<128, CHUNK_COLS / 2>; // 128 rows x 32 bytes (64 fp4)
+            const int w = kittens::warpid(), lane = kittens::laneid();
+            const int gid = lane / 4, tid = lane % 4;
+            const int wm = 32 * (w % 4), wn = 64 * (w / 4); // this warp's first A row and first B row
+            uint32_t a[2][4], b[8][2]; // one K-step of fragments, 8 fp4 per register
+            for (int i = 0; i < NUM_CHUNKS; i++) {
+                const int slot = i % INPUT_PAGES;
+                const int page_id = s.pid(slot);
+                kittens::wait(s.semaphores()[slot], (i / INPUT_PAGES) & 1); // K-step i landed
+
+                uint8_t *page = reinterpret_cast<uint8_t *>(s.pages[page_id].data);
+                auto &at = *reinterpret_cast<tile_t *>(page);
+                auto &bt = *reinterpret_cast<tile_t *>(page + 4096);
+
+                #pragma unroll
+                for (int m = 0; m < 2; m++)
+                    #pragma unroll
+                    for (int h = 0; h < 4; h++)
+                        a[m][h] = *reinterpret_cast<uint32_t *>(at.idx(at.data, make_int2(wm + 16 * m + gid + 8 * (h & 1), 16 * (h >> 1) + 4 * tid)));
+                #pragma unroll
+                for (int n = 0; n < 8; n++)
+                    #pragma unroll
+                    for (int h = 0; h < 2; h++)
+                        b[n][h] = *reinterpret_cast<uint32_t *>(bt.idx(bt.data, make_int2(wn + 8 * n + gid, 16 * h + 4 * tid)));
+                    
+                /* sync to indicate data has been read from all threads */
+                __syncwarp();
+                kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
+                if (i >= NUM_CHUNKS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
+            }
+        }
+    };
 };
