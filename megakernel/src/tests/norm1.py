@@ -3,7 +3,6 @@ Norm Mod Quant
 """
 
 import struct
-from dataclasses import dataclass
 import sys
 from pathlib import Path
 
@@ -16,7 +15,7 @@ SRC = Path(__file__).resolve().parents[1]  # megakernel/src: h3.cu, instructions
 ROOT = SRC.parents[1]
 sys.path.insert(0, str(SRC))
 
-from instructions import BaseGlobals, NoOp, NormModQuant
+from instructions import H3Globals, NoOp, NormModQuant
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 
@@ -52,19 +51,6 @@ def build():
     )
 
 
-@dataclass
-class NormGlobals(BaseGlobals):
-    # same order as globals_t in h3.cuh
-    input_weights: torch.Tensor  # for add_one, dummy, maybe remove
-    output_weights: torch.Tensor  # for add_one, dummy, maybe remove
-    x: torch.Tensor
-    norm_weight_vec: torch.Tensor
-    adaln_table: torch.Tensor
-    adaln_index: torch.Tensor
-    packed: torch.Tensor
-    scales: torch.Tensor
-
-
 def make_schedule(globs, rows, gsf):
     """One NormModQuant per 128-row tile, no dependencies in DAG since there is one op"""
     gsf_bits = struct.unpack("i", struct.pack("f", gsf))[0]  # float32 bits for instruction word 4
@@ -89,9 +75,8 @@ def run(mk, rows, mode):
     num_tiles = (rows + TILE_ROWS - 1) // TILE_ROWS
     packed = torch.zeros(rows, H // 2, device="cuda", dtype=torch.uint8)
     scales = torch.zeros(num_tiles * (H // TILE_COLS), 512, device="cuda", dtype=torch.uint8)  # 84 chunks x 512 B per tile
-    dummy = torch.zeros(TILE_ROWS, H, device="cuda", dtype=torch.bfloat16)
-    globs = NormGlobals(device=x.device, input_weights=dummy, output_weights=dummy, x=x, norm_weight_vec=weight,
-                        adaln_table=table, adaln_index=index, packed=packed, scales=scales)
+    globs = H3Globals(device=x.device, x=x, norm_weight_vec=weight,
+                      adaln_table=table, adaln_index=index, packed=packed, scales=scales)
 
     # these functions 
     schedule = make_schedule(globs, rows, gsf)
@@ -100,8 +85,7 @@ def run(mk, rows, mode):
 
     # mk is pybind module from build() / h3.cu created in main
     def ours():
-        mk.h3(globs.instructions, globs.timings, globs.input_weights, globs.output_weights, globs.x,
-              globs.norm_weight_vec, globs.adaln_table, globs.adaln_index, globs.packed, globs.scales.view(torch.bfloat16))  # 10 args
+        mk.h3(*globs.args())
     ours()
     torch.cuda.synchronize()
 

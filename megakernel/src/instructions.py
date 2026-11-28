@@ -28,6 +28,50 @@ class BaseGlobals:
         return torch.cuda.get_device_properties(self.device).multi_processor_count
 
 
+# dummy (shape, dtype) for each globals_t tensor a test leaves unset; fixed dims must match h3.cuh
+H = 5376
+DUMMIES = {
+    "input_weights": ((128, H), torch.bfloat16),
+    "output_weights": ((128, H), torch.bfloat16),
+    "x": ((128, H), torch.bfloat16),
+    "norm_weight_vec": ((H,), torch.bfloat16),
+    "adaln_table": ((1, 6 * H), torch.bfloat16),
+    "adaln_index": ((128,), torch.int32),
+    "packed": ((128, H // 2), torch.uint8),
+    "scales": ((H // 64, 512), torch.uint8),
+    "w_packed": ((128, H // 2), torch.uint8),
+    "w_scales": ((H // 64, 512), torch.uint8),
+    "gemm_out": ((128, 128), torch.bfloat16),
+}
+
+
+@dataclass
+class H3Globals(BaseGlobals):
+    input_weights: Tensor | None = None
+    output_weights: Tensor | None = None
+    x: Tensor | None = None
+    norm_weight_vec: Tensor | None = None
+    adaln_table: Tensor | None = None
+    adaln_index: Tensor | None = None
+    packed: Tensor | None = None
+    scales: Tensor | None = None
+    w_packed: Tensor | None = None
+    w_scales: Tensor | None = None
+    gemm_out: Tensor | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name, (shape, dtype) in DUMMIES.items():
+            if getattr(self, name) is None:
+                setattr(self, name, torch.zeros(shape, dtype=dtype, device=self.device))
+
+    def args(self) -> list[Tensor]:
+        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier"""
+        tensors = [getattr(self, name) for name in DUMMIES]
+        tensors = [t.view(torch.bfloat16) if name.endswith("scales") else t for name, t in zip(DUMMIES, tensors)]
+        return [self.instructions, self.timings, *tensors]
+
+
 class Instruction:
     @classmethod
     def opcode(cls) -> int:
