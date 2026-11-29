@@ -6,7 +6,7 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 #include "../h3.cuh"
 #include <cute/arch/mma_sm120.hpp> // NVFP4 block-scaled mma.sync
 
-using fp4_mma = cute::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
+using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
 struct GemmOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_GEMM;
@@ -150,6 +150,27 @@ struct GemmOp : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES]); // out_full: all 8 warps arrive each half
             }
+        }
+    };
+
+    struct storer {
+        template <typename globals>
+        static __device__ void run(const globals &g, megakernel::state<config> &s) {
+            const int out_pid = s.pid(INPUT_PAGES);
+            s.wait_page_ready(out_pid);
+            auto &out = *reinterpret_cast<kittens::st_bf<64, 128> *>(s.pages[out_pid].data);
+            const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
+            for (int half = 0; half < 2; half++) {
+                kittens::wait(s.semaphores()[2 * INPUT_PAGES], half); // out_full: all 8 warps staged this half
+                if (kittens::laneid() == 0) {
+                    kittens::tma::store_async(g.gemm_out, out, {0, 0, 2 * row_tile + half, col_tile}); // 64-row tiles of gemm_out
+                    kittens::tma::store_async_read_wait(); // TMA done reading the page
+                }
+                __syncwarp();
+                kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES + 1]); // empty sempahore
+            }
+            if (kittens::laneid() == 0) kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
+            s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release output page to the next instruction
         }
     };
 };
