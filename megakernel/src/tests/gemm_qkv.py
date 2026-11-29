@@ -8,7 +8,7 @@ import sys
 import torch
 from flashinfer import fp4_quantize, mm_fp4
 
-from norm1 import build, gpu_ms  
+from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep it first
 from instructions import Gemm, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 

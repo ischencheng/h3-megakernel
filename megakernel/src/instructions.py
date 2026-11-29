@@ -21,8 +21,9 @@ class BaseGlobals:
     device: torch.device
 
     def __post_init__(self):
-        self.instructions: Tensor | None = None
-        self.timings: Tensor | None = None
+        # set by scheduler.tensorize_instructions
+        self.instructions: Tensor
+        self.timings: Tensor
 
     def sm_count(self) -> int:
         return torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -72,6 +73,7 @@ class H3Globals(BaseGlobals):
         return [self.instructions, self.timings, *tensors]
 
 
+@dataclass
 class Instruction:
     @classmethod
     def opcode(cls) -> int:
