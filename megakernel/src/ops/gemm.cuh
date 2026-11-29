@@ -6,7 +6,7 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 #include "../h3.cuh"
 #include <cute/arch/mma_sm120.hpp> // NVFP4 block-scaled mma.sync
 
-using fp4_mma = cute::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
+using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
 struct GemmOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_GEMM;
