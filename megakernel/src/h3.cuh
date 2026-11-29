@@ -8,17 +8,27 @@
 #include "megakernel.cuh" // for our megakernal runtime
 #include <iostream>
 
+using config = megakernel::default_config;
+
 // operations
 #define OPCODE_TEST 1
+#define OPCODE_ADD_ONE 2 // for writing with add_one
+#define OPCODE_NORM_MOD_QUANT 3
+#define OPCODE_GEMM 4
 
 // constants for h3 architecture
 
 #define RTX6000_SM_COUNT 188
 
-#define HIDDEN_DIM 5376
+#define HIDDEN_DIM 5376 // pref HIDDEN_DIM
+#define H3_HIDDEN_DIM 5376 // repeat but leaving in in case i use both in different places
+#define CHUNK_COLS 64 // how many columns are in one chunk (16 rows, 64 of hidden dim columns)
+#define NUM_CHUNKS (HIDDEN_DIM / CHUNK_COLS)
+#define NORM_EPS 1e-5f // the epsilon that fastvideo uses for RMSNorm calcs
+
+
 #define H3_NUM_BLOCKS 50
 #define H3_NUM_STEPS 8
-#define H3_HIDDEN_DIM 5376
 #define H3_FFN_DIM 14336
 #define H3_HEAD_DIM 128
 #define H3_NUM_ATTENTION_HEADS 56
@@ -32,3 +42,43 @@
 #define H3_NUM_TILES 668
 
 
+struct globals_t {
+    using instruction_layout = megakernel::instruction_layout<config>;
+    using timing_layout = megakernel::timing_layout<config>;
+
+    // kittens::gl encodes device pointer + 4D shape, Each dim either fixed at compile or -1, meaning it
+    // needs to be passed in construction
+    using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
+
+    using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [S, 5376], hidden dim for DiT
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
+    using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
+    using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
+    using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
+    using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
+    using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
+
+
+    // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
+    instruction_layout instructions; // [num_sms, num_instructions, INSTRUCTION_WIDTH]
+    timing_layout timings;           // [num_sms, num_instructions, TIMING_WIDTH]
+
+    test_t input_weights; // DO NOT USE
+    test_t output_weights; // DO NOT USE
+
+    hidden_t x; // hidden weights of Dit
+    hidden_col_t norm_weight_vec; // weights per dim for RMS norm
+    adaln_table_t adaln_table; // AdaLN modulation table, one row per unique timestep
+    token_index_t adaln_index; // table row for each token
+    packed_t packed; // output for norm mod quant op
+    scales_t scales; // output for norm mod quant op
+    packed_t w_packed; // W_qkv fp4 info
+    scales_t w_scales; // W_qkv scale factors for dequantization
+    gemm_out_t gemm_out; // GEMM output
+
+    // launch shape for kittens::py::bind_kernel: one block per SM, since the
+    // runtime indexes instructions by get_smid(), not blockIdx.x
+    dim3 grid() { return dim3(instructions.depth()); }
+    dim3 block() { return dim3(config::NUM_THREADS); }
+    int dynamic_shared_memory() { return config::DYNAMIC_SHARED_MEMORY; }
+};
