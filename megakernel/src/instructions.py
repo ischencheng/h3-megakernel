@@ -49,6 +49,12 @@ DUMMIES = {
     "k_pooled": ((56, 1, 128), torch.float32),
     "v_pooled": ((56, 1, 128), torch.float32),
     "tile_sizes": ((1,), torch.int32),
+    "q_fp4": ((56, 128, 64), torch.uint8),
+    "q_sf": ((56, 128, 8), torch.uint8),
+    "k_fp4": ((56, 128, 64), torch.uint8),
+    "k_sf": ((56, 128, 8), torch.uint8),
+    "v_fp4": ((56, 128, 64), torch.uint8),
+    "v_sf": ((56, 128, 8), torch.uint8),
 }
 
 
@@ -72,6 +78,12 @@ class H3Globals(BaseGlobals):
     k_pooled: Tensor | None = None
     v_pooled: Tensor | None = None
     tile_sizes: Tensor | None = None
+    q_fp4: Tensor | None = None
+    q_sf: Tensor | None = None
+    k_fp4: Tensor | None = None
+    k_sf: Tensor | None = None
+    v_fp4: Tensor | None = None
+    v_sf: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -214,6 +226,29 @@ class VsaPool(Instruction):
     @classmethod
     def opcode(cls) -> int:
         return OPCODE_VSA_POOL
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return self.heads * bin(self.tensors).count("1")
+
+
+OPCODE_ATTN_QUANT = 6  # must match megakernel/src/h3.cuh
+
+
+# AttnQuantOp in ops/attn_quant.cuh: nvfp4 q, k and v of one 128-token block for a range of heads
+@dataclass
+class AttnQuant(Instruction):
+    block: int    # s.instruction()[1]
+    head0: int    # s.instruction()[2]
+    heads: int    # s.instruction()[3]
+    tensors: int  # s.instruction()[4]: VSA_Q | VSA_K | VSA_V
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_QUANT
 
     @classmethod
     def tags(cls) -> dict[str, Any]:
