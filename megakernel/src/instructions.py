@@ -6,6 +6,7 @@ Each Instruction subclass mirrors one C++ op: opcode() must match the op's
 words 1, 2, ... that the op reads with s.instruction()[1], [2], ...
 """
 
+import math
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -55,6 +56,10 @@ DUMMIES = {
     "k_sf": ((56, 128, 8), torch.uint8),
     "v_fp4": ((56, 128, 64), torch.uint8),
     "v_sf": ((56, 128, 8), torch.uint8),
+    "q2k_idx": ((56, 1, 1), torch.int32),
+    "q2k_num": ((56, 1), torch.int32),
+    "q2k_quad": ((56, 1, 1), torch.uint8),
+    "vsa_scores": ((56, 1, 1), torch.float32),
 }
 
 
@@ -84,6 +89,10 @@ class H3Globals(BaseGlobals):
     k_sf: Tensor | None = None
     v_fp4: Tensor | None = None
     v_sf: Tensor | None = None
+    q2k_idx: Tensor | None = None
+    q2k_num: Tensor | None = None
+    q2k_quad: Tensor | None = None
+    vsa_scores: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -256,3 +265,42 @@ class AttnQuant(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return self.heads * bin(self.tensors).count("1")
+
+
+OPCODE_VSA_SELECT = 7  # must match megakernel/src/h3.cuh
+
+
+# VsaSelectOp in ops/vsa_select.cuh: tile scores, top-k and block lists of 8 query blocks of one head
+@dataclass
+class VsaSelect(Instruction):
+    head: int     # s.instruction()[1]
+    block0: int   # s.instruction()[2]
+    flags: int    # s.instruction()[3]: EXEMPT | DENSE | SCORES
+    prefix: int   # s.instruction()[4]: prefix tiles, their rows stay dense
+    spans: tuple  # s.instruction()[5] = 3 x spans, then (start, end, k) per top-k region
+
+    EXEMPT, DENSE, SCORES = 1, 2, 4
+
+    @classmethod
+    def spans_for(cls, tiles, prefix, video_spans, span_sparsities, sparsity, exempt):
+        # flags and spans that select what fastvideo's _build_block_mask selects
+        if sparsity <= 0.0:
+            span_sparsities = (0.0,) * len(video_spans)
+        ks = [max(1, min(math.ceil((1 - s) * (end - start)), end - start))
+              for (start, end), s in zip(video_spans, span_sparsities)]
+        if all(k == end - start for k, (start, end) in zip(ks, video_spans)):
+            return cls.DENSE, ()
+        if exempt or prefix == 0:
+            return cls.EXEMPT, tuple(v for (start, end), k in zip(video_spans, ks) for v in (start, end, k))
+        return 0, (0, tiles, min(ks[0] + prefix, tiles))  # prefix keys compete in one top-k
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_VSA_SELECT
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0
