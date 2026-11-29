@@ -15,6 +15,9 @@ using config = megakernel::default_config;
 #define OPCODE_ADD_ONE 2 // for writing with add_one
 #define OPCODE_NORM_MOD_QUANT 3
 #define OPCODE_GEMM 4
+#define OPCODE_VSA_POOL 5
+#define OPCODE_ATTN_QUANT 6
+#define OPCODE_VSA_SELECT 7
 
 // constants for h3 architecture
 
@@ -32,6 +35,8 @@ using config = megakernel::default_config;
 #define H3_FFN_DIM 14336
 #define H3_HEAD_DIM 128
 #define H3_NUM_ATTENTION_HEADS 56
+#define H3_ATTN_DIM (H3_NUM_ATTENTION_HEADS * H3_HEAD_DIM) // 7168, width of q, k and v
+#define VSA_TILE 64 // tokens per sparse attention tile
 #define H3_NUM_MODALITIES 3
 #define H3_TEXT_EMBED_DIM 5120
 #define H3_VIDEO_LATENT_CHANNELS 96
@@ -58,6 +63,15 @@ struct globals_t {
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
 
+    using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
+    using pooled_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, H3_HEAD_DIM>; // [56, tiles, 128]
+    using tile_sizes_t = kittens::gl<int, 1, 1, 1, -1>; // [tiles], valid tokens per tile
+    using fp4_rows_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tokens, bytes], fp8 = byte carrier
+    using lists_t = kittens::gl<int, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, blocks, blocks]
+    using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
+    using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
+    using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
+
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
     instruction_layout instructions; // [num_sms, num_instructions, INSTRUCTION_WIDTH]
@@ -75,6 +89,16 @@ struct globals_t {
     packed_t w_packed; // W_qkv fp4 info
     scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
+
+    qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
+    pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
+    tile_sizes_t tile_sizes;
+    fp4_rows_t q_fp4, q_sf, k_fp4, k_sf; // [56, tokens, 64] e2m1 pairs, [56, tokens, 8] e4m3 scales
+    fp4_cols_t v_fp4, v_sf; // [56, 128, tokens / 2], [56, 128, tokens / 16]
+    lists_t q2k_idx; // key blocks of each query block, last first, zero after the count
+    counts_t q2k_num;
+    fp4_rows_t q2k_quad; // which 64x64 quarters of each listed block, bits 1 2 4 8
+    scores_t vsa_scores; // pooled q . k / sqrt(128), for the gate branch
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x
