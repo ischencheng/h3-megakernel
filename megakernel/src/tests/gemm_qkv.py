@@ -3,6 +3,7 @@ Reference: FlashInfer mm_fp4, what FastVideo's NVFP4 linear calls (fastvideo/lay
 """
 
 import struct
+import sys
 
 import torch
 from flashinfer import fp4_quantize, mm_fp4
@@ -55,7 +56,8 @@ def run(mk, rows):
 
 def main():
     mk = build()
-    results = [run(mk, rows) for rows in (300, 4096, 37710, 75420)]
+    sizes = [int(r) for r in sys.argv[1:]] or [300, 4096, 37710, 75420]  # e.g. `gemm_qkv.py 37710` for ncu
+    results = [run(mk, rows) for rows in sizes]
 
     print("\ntime per call (ms), FlashInfer mm_fp4: auto = FastVideo default backend, cutlass = its faster option on sm_120")
     print(f"{'rows':>6}  {'ours':>8}  {'auto':>8}  {'cutlass':>8}  {'TFLOPS':>7}  {'vs auto':>7}  {'vs cutlass':>10}")

@@ -32,19 +32,25 @@ image = (
 app = modal.App("gemm_qkv_test")
 
 @app.function(image= image, gpu="RTX-PRO-6000", timeout= 1800)
-def test():
-    import subprocess, sys
-    r = subprocess.run([sys.executable, "/root/h3mk/megakernel/src/tests/gemm_qkv.py"], capture_output=True, text=True)
+def test(ncu: bool = False):
+    import os, subprocess, sys
+    cmd = [sys.executable, "/root/h3mk/megakernel/src/tests/gemm_qkv.py"]
+    if ncu:  # profile the first megakernel launch (kernel "mk") at one size
+        cmd = ["ncu", "--set", "full", "--clock-control", "none", "-k", "regex:^mk", "-c", "1", "-f", "-o", "/tmp/gemm_qkv", *cmd, "37710"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     print(r.stdout)
     print(r.stderr, file=sys.stderr)
-    return r.stdout + r.stderr, r.returncode  
+    report = open("/tmp/gemm_qkv.ncu-rep", "rb").read() if os.path.exists("/tmp/gemm_qkv.ncu-rep") else None
+    return r.stdout + r.stderr, r.returncode, report
 
 
 @app.local_entrypoint()
-def main():
-    output, code = test.remote()
+def main(ncu: bool = False):
+    output, code, report = test.remote(ncu)
     results = ROOT / "megakernel" / "results"
     results.mkdir(exist_ok=True)
     out_file = results / f"gemm_qkv_{datetime.now():%Y%m%d_%H%M%S}.txt" 
     out_file.write_text(output)
+    if report:
+        out_file.with_suffix(".ncu-rep").write_bytes(report)  # open with Nsight Compute (ncu-ui)
     print(f"opcode 4 GEMM (QKV shape) test {'complete' if code == 0 else 'FAILED'}, output in {out_file}")
