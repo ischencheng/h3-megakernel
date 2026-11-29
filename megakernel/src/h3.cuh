@@ -63,8 +63,8 @@ struct globals_t {
     instruction_layout instructions; // [num_sms, num_instructions, INSTRUCTION_WIDTH]
     timing_layout timings;           // [num_sms, num_instructions, TIMING_WIDTH]
 
-    test_t input_weights;
-    test_t output_weights;
+    test_t input_weights; // DO NOT USE
+    test_t output_weights; // DO NOT USE
 
     hidden_t x; // hidden weights of Dit
     hidden_col_t norm_weight_vec; // weights per dim for RMS norm

@@ -127,6 +127,29 @@ struct GemmOp : megakernel::NoOp<config> {
                                      d[0], d[1], d[2], d[3], sfa[m], sfb[n]);
                     }
             }
+
+            // epilogue: scale by alpha, bf16, stage the 128x128 tile as two 64-row halves in the output page
+            const float alpha = __int_as_float(s.instruction()[3]);
+            s.wait_page_ready(s.pid(INPUT_PAGES));
+            auto &out = *reinterpret_cast<kittens::st_bf<64, 128> *>(s.pages[s.pid(INPUT_PAGES)].data);
+            for (int half = 0; half < 2; half++) {
+                if (half == 1) kittens::wait(s.semaphores()[2 * INPUT_PAGES + 1], 0); // storer done with half 0
+                if (wm / 64 == half) { // warps 0, 1, 4, 5 own rows 0-63; 2, 3, 6, 7 own rows 64-127
+                    #pragma unroll
+                    for (int m = 0; m < 2; m++)
+                        #pragma unroll
+                        for (int n = 0; n < 8; n++)
+                            #pragma unroll
+                            for (int h = 0; h < 2; h++) { // h = 0: row gid, 1: row gid + 8
+                                const int r = wm % 64 + 16 * m + gid + 8 * h, c = wn + 8 * n + 2 * tid;
+                                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c))) =
+                                    __floats2bfloat162_rn(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]);
+                            }
+                }
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); // writes visible to the TMA store
+                __syncwarp();
+                kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES]); // out_full: all 8 warps arrive each half
+            }
         }
     };
 };
