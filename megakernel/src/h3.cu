@@ -24,7 +24,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // name: python func name
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
-                                      AddOneOp, NormModQuantOp, GemmOp, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp>>(
+                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -39,6 +39,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::w_packed,
         &globals_t::w_scales,
         &globals_t::gemm_out,
+        &globals_t::q_norm_weight,
+        &globals_t::k_norm_weight,
+        &globals_t::rope_cos,
+        &globals_t::rope_sin,
         &globals_t::q,
         &globals_t::k,
         &globals_t::v,

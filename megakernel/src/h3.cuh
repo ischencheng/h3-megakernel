@@ -19,6 +19,7 @@ using config = megakernel::default_config;
 #define OPCODE_ATTN_QUANT 6
 #define OPCODE_VSA_SELECT 7
 #define OPCODE_ATTN_SPARSE 8
+#define OPCODE_GEMM_QKV 9 // GEMM + QK-norm + RoPE epilogue
 
 // constants for h3 architecture
 
@@ -37,6 +38,7 @@ using config = megakernel::default_config;
 #define H3_HEAD_DIM 128
 #define H3_NUM_ATTENTION_HEADS 56
 #define H3_ATTN_DIM (H3_NUM_ATTENTION_HEADS * H3_HEAD_DIM) // 7168, width of q, k and v
+#define H3_ROPE_DIM 96 // RoPE rotates the first 96 of 128 head channels (2 * 3 * rope_freq_dim)
 #define VSA_TILE 64 // tokens per sparse attention tile
 #define H3_NUM_MODALITIES 3
 #define H3_TEXT_EMBED_DIM 5120
@@ -63,6 +65,8 @@ struct globals_t {
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
+    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
+    using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token
 
     using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
     using pooled_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, H3_HEAD_DIM>; // [56, tiles, 128]
@@ -94,6 +98,8 @@ struct globals_t {
     packed_t w_packed; // W_qkv fp4 info
     scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
+    head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
+    rope_t rope_cos, rope_sin;
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile

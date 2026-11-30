@@ -44,6 +44,10 @@ DUMMIES = {
     "w_packed": ((128, H // 2), torch.uint8),
     "w_scales": ((H // 64, 512), torch.uint8),
     "gemm_out": ((128, 128), torch.bfloat16),
+    "q_norm_weight": ((128,), torch.bfloat16),
+    "k_norm_weight": ((128,), torch.bfloat16),
+    "rope_cos": ((128, 96), torch.bfloat16),
+    "rope_sin": ((128, 96), torch.bfloat16),
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
@@ -85,6 +89,10 @@ class H3Globals(BaseGlobals):
     w_packed: Tensor | None = None
     w_scales: Tensor | None = None
     gemm_out: Tensor | None = None
+    q_norm_weight: Tensor | None = None
+    k_norm_weight: Tensor | None = None
+    rope_cos: Tensor | None = None
+    rope_sin: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
@@ -236,6 +244,18 @@ class Gemm(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmQkv(Gemm):
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v; col_tile / 56 picks which"""
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_QKV
 
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh

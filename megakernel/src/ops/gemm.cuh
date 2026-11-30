@@ -8,8 +8,56 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 
 using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
-struct GemmOp : megakernel::NoOp<config> {
-    static constexpr int opcode = OPCODE_GEMM;
+// OPCODE picks the epilogue: OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v
+template <int OPCODE>
+struct GemmT : megakernel::NoOp<config> {
+    static constexpr int opcode = OPCODE;
+
+    // per-head RMSNorm, then RoPE on the first 96 channels, in place on a staged 64-row half
+    // same math as fused_qknorm_rope (FastVideo minimax_h3_fusions/qknorm_rope.py): fp32 from the bf16 GEMM output
+    template <typename globals>
+    static __device__ void qk_norm_rope(const globals &g, megakernel::state<config> &s,
+                                        kittens::st_bf<64, 128> &out, int half) {
+        const int row_tile = s.instruction()[1], section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v
+        if (section == 2) return; // v passes through
+        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // both column halves of every row are staged
+        const auto &w = section == 0 ? g.q_norm_weight : g.k_norm_weight;
+        const int lane = kittens::laneid(), c = 4 * lane; // lane owns cols c..c+3 of a row
+        const int partner = lane < 12 ? lane + 12 : lane < 24 ? lane - 12 : lane; // holds cols c +- 48, the rotate-half pair
+        float wt[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) wt[j] = __bfloat162float(w.raw_ptr[c + j]);
+        for (int r = 8 * kittens::warpid(); r < 8 * kittens::warpid() + 8; r++) { // 8 rows per warp
+            float y[4], p[4], ss = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const float2 v = __bfloat1622float2(*reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c + 2 * j))));
+                y[2 * j] = v.x, y[2 * j + 1] = v.y;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; j++) ss += y[j] * y[j];
+            #pragma unroll
+            for (int o = 16; o > 0; o /= 2) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            const float inv_rms = rsqrtf(ss / H3_HEAD_DIM + NORM_EPS);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) y[j] *= inv_rms * wt[j];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) p[j] = __shfl_sync(0xffffffffu, y[j], partner);
+            const int row = 128 * row_tile + 64 * half + r; // token, indexes cos / sin
+            if (lane < 24 && row < g.rope_cos.rows()) { // pad rows past S skip the table read
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float cs = __bfloat162float(g.rope_cos.raw_ptr[row * H3_ROPE_DIM + c + j]);
+                    const float sn = __bfloat162float(g.rope_sin.raw_ptr[row * H3_ROPE_DIM + c + j]);
+                    y[j] = y[j] * cs + (lane < 12 ? -p[j] : p[j]) * sn;
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; j++)
+                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c + 2 * j))) = __floats2bfloat162_rn(y[2 * j], y[2 * j + 1]);
+        }
+    }
+
     static constexpr int INPUT_PAGES = config::NUM_PAGES - 1; // last logical page is for storer
     struct controller {
         template <typename globals>
