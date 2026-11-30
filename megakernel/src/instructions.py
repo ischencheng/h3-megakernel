@@ -411,3 +411,25 @@ class DecGemm(Instruction):
     def cost(self, globs: BaseGlobals) -> float:
         return 4 if self.linear == DEC_W2 else 1
 
+
+OPCODE_DEC_ATTN = 10  # must match megakernel/src/h3.cuh
+
+
+# DecAttnOp in ops/dec_attn.cuh: 128 query rows of one head of a tile against all of the tile's keys
+@dataclass
+class DecAttn(Instruction):
+    tile: int    # s.instruction()[1]
+    head: int    # s.instruction()[2]
+    qblock: int  # s.instruction()[3]: query rows 128 qblock .. +127
+    buffer: int  # s.instruction()[4]: which of the two q, k, v buffers
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_ATTN
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 2

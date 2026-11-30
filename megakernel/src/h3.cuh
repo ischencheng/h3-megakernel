@@ -20,6 +20,7 @@ using config = megakernel::default_config;
 #define OPCODE_VSA_SELECT 7
 #define OPCODE_DEC_ROWQUANT 8
 #define OPCODE_DEC_GEMM 9
+#define OPCODE_DEC_ATTN 10
 
 // instruction words 26-31 hold the cross-sm dependencies, see deps.cuh
 #define DEP_WAIT 26 // counter to wait on
