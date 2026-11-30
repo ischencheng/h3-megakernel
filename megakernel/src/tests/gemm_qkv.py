@@ -8,7 +8,7 @@ import sys
 import torch
 from flashinfer import fp4_quantize, mm_fp4
 
-from norm1 import build, gpu_ms  
+from norm1 import build, gpu_ms, print_timings  
 from instructions import Gemm, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
@@ -48,6 +48,7 @@ def run(mk, rows):
     err = ((out.float() - ref.float()).abs().max() / ref.float().abs().max()).item()
     ok = err < 1e-2
     print(f"rows={rows:5d}  tiles={len(nodes):6d}  max_err/max_ref={err:.2e}  {'PASS' if ok else 'FAIL'}")
+    print_timings(globs, Gemm)  # from the first launch, before the timing loops overwrite globs.timings
 
     timing = {"rows": rows, "ours": gpu_ms(run_mk), "auto": gpu_ms(lambda: ref_fn("auto")),
               "cutlass": gpu_ms(lambda: ref_fn("cutlass"))}
