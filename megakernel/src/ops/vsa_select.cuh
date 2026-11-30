@@ -15,7 +15,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
     __device__ static inline int num_chunks(int tiles) { return (tiles + KEYS - 1) / KEYS; }
 
     __device__ static inline void bulk_load(void *dst, const void *src, uint32_t bytes, kittens::semaphore &bar) {
-        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n"
                      :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src), "r"(bytes),
                         "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&bar)))
                      : "memory");

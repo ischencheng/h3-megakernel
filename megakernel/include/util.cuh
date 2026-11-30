@@ -277,6 +277,9 @@ constexpr int TEVENT_TRIPLES_OUTPUT_READY = 125;
         int num_iters = g.instructions.rows();                                 \
         for (mks.instruction_index = 0, mks.instruction_ring = 0;              \
              mks.instruction_index < num_iters; mks.next_instruction()) {      \
+            if (is_consumer)                                                   \
+                kittens::warpgroup::increase_registers<                        \
+                    config::CONSUMER_REGISTERS>();                             \
             mks.await_instruction();                                           \
             if (kittens::laneid() == 0) {                                               \
                 if (is_consumer) {                                             \

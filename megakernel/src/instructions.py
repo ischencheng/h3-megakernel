@@ -61,6 +61,14 @@ DUMMIES = {
     "q2k_num": ((56, 1), torch.int32),
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
+    "attn_q": ((1, 128, 64), torch.uint8),
+    "attn_q_scales": ((2, 512), torch.uint8),
+    "attn_k": ((1, 128, 64), torch.uint8),
+    "attn_k_scales": ((2, 512), torch.uint8),
+    "attn_vt": ((1, 128, 64), torch.uint8),
+    "attn_vt_scales": ((2, 512), torch.uint8),
+    "kv_valid": ((2,), torch.int32),
+    "attn_out": ((1, 128, 128), torch.bfloat16),
 }
 
 
@@ -94,6 +102,14 @@ class H3Globals(BaseGlobals):
     q2k_num: Tensor | None = None
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
+    attn_q: Tensor | None = None
+    attn_q_scales: Tensor | None = None
+    attn_k: Tensor | None = None
+    attn_k_scales: Tensor | None = None
+    attn_vt: Tensor | None = None
+    attn_vt_scales: Tensor | None = None
+    kv_valid: Tensor | None = None
+    attn_out: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -306,3 +322,26 @@ class VsaSelect(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_ATTN_SPARSE = 8  # must match megakernel/src/h3.cuh
+
+
+# AttnSparseOp in ops/attn_sparse.cuh: one 128-row query block of one head over its KV block list (FP4, SageAttention3 numerics)
+@dataclass
+class AttnSparse(Instruction):
+    head: int             # s.instruction()[1]
+    q_block: int          # s.instruction()[2]
+    scale_log2_bits: int  # s.instruction()[3]: float32 bits of softmax_scale * log2(e)
+    num_blocks: int       # s.instruction()[4]: schedule cost only; the kernel reads q2k_num
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_SPARSE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return float(self.num_blocks)

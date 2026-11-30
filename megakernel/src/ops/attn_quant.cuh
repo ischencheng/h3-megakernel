@@ -106,7 +106,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], chunk);
                 const int t = nth_tensor(bits, i / (2 * nh));
                 const auto &src = t == 0 ? g.q : (t == 1 ? g.k : g.v);
-                kittens::tma::load_async(chunk, src, {0, 0, 2 * blk + i % 2, h0 + i / 2 % nh}, s.semaphores()[slot]);
+                megakernel::tma::load_async(chunk, src, {0, 0, 2 * blk + i % 2, h0 + i / 2 % nh}, s.semaphores()[slot]);
             }
         }
     };

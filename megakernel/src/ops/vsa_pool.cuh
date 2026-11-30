@@ -63,7 +63,7 @@ struct VsaPoolOp : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], chunk);
                 const int t = nth_tensor(bits, i / nh);
                 const auto &src = t == 0 ? g.q : (t == 1 ? g.k : g.v);
-                kittens::tma::load_async(chunk, src, {0, 0, tile, h0 + i % nh}, s.semaphores()[slot]);
+                megakernel::tma::load_async(chunk, src, {0, 0, tile, h0 + i % nh}, s.semaphores()[slot]);
             }
         }
     };

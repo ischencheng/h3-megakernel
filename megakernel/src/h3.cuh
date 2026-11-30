@@ -18,6 +18,7 @@ using config = megakernel::default_config;
 #define OPCODE_VSA_POOL 5
 #define OPCODE_ATTN_QUANT 6
 #define OPCODE_VSA_SELECT 7
+#define OPCODE_ATTN_SPARSE 8
 
 // constants for h3 architecture
 
@@ -71,6 +72,10 @@ struct globals_t {
     using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
     using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
     using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
+    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups
+    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>>; // [H, 128, L/2] fp4 V transposed
+    using attn_valid_t = kittens::gl<int, 1, 1, 1, -1>; // [2 * L/128] valid keys per 64-key half
+    using attn_out_t = kittens::gl<kittens::bf16, 1, -1, -1, H3_HEAD_DIM, kittens::st_bf<64, H3_HEAD_DIM>>; // [H, L, 128]
 
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
@@ -99,6 +104,15 @@ struct globals_t {
     counts_t q2k_num;
     fp4_rows_t q2k_quad; // which 64x64 quarters of each listed block, bits 1 2 4 8
     scores_t vsa_scores; // pooled q . k / sqrt(128), for the gate branch
+    
+    attn_qk_t attn_q; // sparse attention inputs, SageAttention3 FP4 layouts (attn_qat_infer/api.py)
+    scales_t attn_q_scales; // e4m3 per 16, 512 B per 64 rows
+    attn_qk_t attn_k;
+    scales_t attn_k_scales;
+    attn_vt_t attn_vt;
+    scales_t attn_vt_scales;
+    attn_valid_t kv_valid;
+    attn_out_t attn_out; // bf16 attention output
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x
