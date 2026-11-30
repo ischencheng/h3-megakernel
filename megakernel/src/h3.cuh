@@ -66,7 +66,7 @@ struct globals_t {
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
-    using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token
+    using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
     using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
     using pooled_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, H3_HEAD_DIM>; // [56, tiles, 128]

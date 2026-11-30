@@ -18,44 +18,49 @@ struct GemmT : megakernel::NoOp<config> {
     template <typename globals>
     static __device__ void qk_norm_rope(const globals &g, megakernel::state<config> &s,
                                         kittens::st_bf<64, 128> &out, int half) {
-        const int row_tile = s.instruction()[1], section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v
+        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v
         if (section == 2) return; // v passes through
-        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // both column halves of every row are staged
-        const auto &w = section == 0 ? g.q_norm_weight : g.k_norm_weight;
-        const int lane = kittens::laneid(), c = 4 * lane; // lane owns cols c..c+3 of a row
-        const int partner = lane < 12 ? lane + 12 : lane < 24 ? lane - 12 : lane; // holds cols c +- 48, the rotate-half pair
-        float wt[4];
-        #pragma unroll
-        for (int j = 0; j < 4; j++) wt[j] = __bfloat162float(w.raw_ptr[c + j]);
-        for (int r = 8 * kittens::warpid(); r < 8 * kittens::warpid() + 8; r++) { // 8 rows per warp
-            float y[4], p[4], ss = 0.f;
-            #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                const float2 v = __bfloat1622float2(*reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c + 2 * j))));
-                y[2 * j] = v.x, y[2 * j + 1] = v.y;
+        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // all 8 warps' columns of this half are staged
+        if (kittens::warpid() >= 4) return; // warps 0-3 each take 16 full rows (a whole head)
+
+        kittens::rt_fl<16, 128> y;
+        kittens::group<4>::load(y, out); // warp w gets rows 16w..16w+15
+
+        // RMSNorm: y * rsqrt(mean(y^2) + eps) * weight
+        kittens::rt_fl<16, 128> sq;
+        kittens::rt_fl<16, 128>::col_vec inv_rms; // one value per row
+        kittens::warp::mul(sq, y, y);
+        kittens::warp::row_sum(inv_rms, sq);
+        for (int o = 0; o < inv_rms.outer_dim; ++o) // no vector rsqrt in TK, same loop as the norm op
+            for (int n = 0; n < inv_rms.inner_dim; ++n) {
+                inv_rms.data[o][n].x = rsqrtf(inv_rms.data[o][n].x / H3_HEAD_DIM + NORM_EPS);
+                inv_rms.data[o][n].y = rsqrtf(inv_rms.data[o][n].y / H3_HEAD_DIM + NORM_EPS);
             }
-            #pragma unroll
-            for (int j = 0; j < 4; j++) ss += y[j] * y[j];
-            #pragma unroll
-            for (int o = 16; o > 0; o /= 2) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-            const float inv_rms = rsqrtf(ss / H3_HEAD_DIM + NORM_EPS);
-            #pragma unroll
-            for (int j = 0; j < 4; j++) y[j] *= inv_rms * wt[j];
-            #pragma unroll
-            for (int j = 0; j < 4; j++) p[j] = __shfl_sync(0xffffffffu, y[j], partner);
-            const int row = 128 * row_tile + 64 * half + r; // token, indexes cos / sin
-            if (lane < 24 && row < g.rope_cos.rows()) { // pad rows past S skip the table read
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    const float cs = __bfloat162float(g.rope_cos.raw_ptr[row * H3_ROPE_DIM + c + j]);
-                    const float sn = __bfloat162float(g.rope_sin.raw_ptr[row * H3_ROPE_DIM + c + j]);
-                    y[j] = y[j] * cs + (lane < 12 ? -p[j] : p[j]) * sn;
-                }
-            }
-            #pragma unroll
-            for (int j = 0; j < 2; j++)
-                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c + 2 * j))) = __floats2bfloat162_rn(y[2 * j], y[2 * j + 1]);
-        }
+        kittens::warp::mul_row(y, y, inv_rms);
+        kittens::rt_fl<16, 128>::row_vec wv; // one weight per column
+        kittens::warp::load(wv, section == 0 ? g.q_norm_weight : g.k_norm_weight, {0, 0, 0, 0});
+        kittens::warp::mul_col(y, y, wv);
+
+        // RoPE (rotate half): x1 = cols 0-47, x2 = cols 48-95, cols 96-127 unchanged
+        //   x1' = x1 * cos[0:48] - x2 * sin[0:48],  x2' = x2 * cos[48:96] + x1 * sin[48:96]
+        // 48 cols = 3 register subtiles, so x1 is subtiles 0-2 of y and x2 is subtiles 3-5
+        kittens::rt_fl<16, 48> x1, x2, c1, c2, s1, s2, t;
+        for (int j = 0; j < 3; j++) x1.tiles[0][j] = y.tiles[0][j], x2.tiles[0][j] = y.tiles[0][j + 3];
+        const int row16 = (128 * s.instruction()[1] + 64 * half) / 16 + kittens::warpid(); // this warp's tokens, in 16-row units
+        kittens::warp::load(c1, g.rope_cos, {0, 0, row16, 0});
+        kittens::warp::load(c2, g.rope_cos, {0, 0, row16, 1});
+        kittens::warp::load(s1, g.rope_sin, {0, 0, row16, 0});
+        kittens::warp::load(s2, g.rope_sin, {0, 0, row16, 1});
+        kittens::warp::mul(c1, x1, c1);  // x1 cos
+        kittens::warp::mul(t, x2, s1);   // x2 sin
+        kittens::warp::sub(c1, c1, t);   // x1'
+        kittens::warp::mul(c2, x2, c2);  // x2 cos
+        kittens::warp::mul(t, x1, s2);   // x1 sin
+        kittens::warp::add(c2, c2, t);   // x2'
+        for (int j = 0; j < 3; j++) y.tiles[0][j] = c1.tiles[0][j], y.tiles[0][j + 3] = c2.tiles[0][j];
+
+        kittens::group<4>::store(out, y); // fp32 -> bf16 back into the staged half
+        __syncwarp();
     }
 
     static constexpr int INPUT_PAGES = config::NUM_PAGES - 1; // last logical page is for storer
@@ -194,6 +199,7 @@ struct GemmT : megakernel::NoOp<config> {
                                     __floats2bfloat162_rn(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]);
                             }
                 }
+                if constexpr (OPCODE == OPCODE_GEMM_QKV) qk_norm_rope(g, s, out, half);
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); // writes visible to the TMA store
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES]); // out_full: all 8 warps arrive each half
@@ -211,7 +217,13 @@ struct GemmT : megakernel::NoOp<config> {
             for (int half = 0; half < 2; half++) {
                 kittens::wait(s.semaphores()[2 * INPUT_PAGES], half); // out_full: all 8 warps staged this half
                 if (kittens::laneid() == 0) {
-                    kittens::tma::store_async(g.gemm_out, out, {0, 0, 2 * row_tile + half, col_tile}); // 64-row tiles of gemm_out
+                    if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col_tile = section * 56 + head
+                        const int section = col_tile / H3_NUM_ATTENTION_HEADS, head = col_tile % H3_NUM_ATTENTION_HEADS;
+                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : g.v;
+                        kittens::tma::store_async(dst, out, {0, 0, 2 * row_tile + half, head});
+                    } else {
+                        kittens::tma::store_async(g.gemm_out, out, {0, 0, 2 * row_tile + half, col_tile}); // 64-row tiles of gemm_out
+                    }
                     kittens::tma::store_async_read_wait(); // TMA done reading the page
                 }
                 __syncwarp();
@@ -222,3 +234,6 @@ struct GemmT : megakernel::NoOp<config> {
         }
     };
 };
+
+using GemmOp = GemmT<OPCODE_GEMM>;
+using GemmQkvOp = GemmT<OPCODE_GEMM_QKV>;
