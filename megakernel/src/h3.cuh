@@ -19,6 +19,7 @@ using config = megakernel::default_config;
 #define OPCODE_ATTN_QUANT 6
 #define OPCODE_VSA_SELECT 7
 #define OPCODE_DEC_ROWQUANT 8
+#define OPCODE_DEC_GEMM 9
 
 // instruction words 26-31 hold the cross-sm dependencies, see deps.cuh
 #define DEP_WAIT 26 // counter to wait on
@@ -59,6 +60,8 @@ using config = megakernel::default_config;
 #define DEC_FFN 8192
 #define DEC_HEADS 32
 #define DEC_HEAD_DIM 64
+#define DEC_ROTARY 48 // rope channels of each head
+#define DEC_W_ROWS (4 * DEC_HIDDEN + 2 * DEC_FFN) // qkv, out and w1 rows of one block
 
 
 struct globals_t {
@@ -135,6 +138,12 @@ struct globals_t {
     dec_vec_t dec_s; // their scales
     dec_i8_ffn_t dec_a_ffn; // int8 rows for w2
     dec_vec_t dec_s_ffn;
+    dec_heads_t dec_q, dec_k, dec_v; // [2 x tiles, tokens, 32, 64]: two buffers, so a block's qkv never overwrites keys the last block's attention reads
+    dec_i8_t dec_w; // [blocks x 24576, 2048] int8 qkv, out and w1 of each block
+    dec_i8_ffn_t dec_w_ffn; // [blocks x 2048, 8192] int8 w2
+    dec_vec_t dec_wscale, dec_wbias; // per output channel, w2's after every block's w rows
+    dec_table_t dec_gate; // [2 x blocks, 2048] scale1 and scale2
+    dec_table_t dec_cos, dec_sin; // [rows, 48]
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x

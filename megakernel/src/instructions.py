@@ -69,6 +69,16 @@ DUMMIES = {
     "dec_s": ((128,), torch.float32),
     "dec_a_ffn": ((128, 8192), torch.uint8),
     "dec_s_ffn": ((128,), torch.float32),
+    "dec_q": ((2, 128, 32, 64), torch.float16),
+    "dec_k": ((2, 128, 32, 64), torch.float16),
+    "dec_v": ((2, 128, 32, 64), torch.float16),
+    "dec_w": ((128, 2048), torch.uint8),
+    "dec_w_ffn": ((128, 8192), torch.uint8),
+    "dec_wscale": ((1,), torch.float32),
+    "dec_wbias": ((1,), torch.float32),
+    "dec_gate": ((2, 2048), torch.float32),
+    "dec_cos": ((128, 48), torch.float32),
+    "dec_sin": ((128, 48), torch.float32),
 }
 
 
@@ -111,6 +121,16 @@ class H3Globals(BaseGlobals):
     dec_s: Tensor | None = None
     dec_a_ffn: Tensor | None = None
     dec_s_ffn: Tensor | None = None
+    dec_q: Tensor | None = None
+    dec_k: Tensor | None = None
+    dec_v: Tensor | None = None
+    dec_w: Tensor | None = None
+    dec_w_ffn: Tensor | None = None
+    dec_wscale: Tensor | None = None
+    dec_wbias: Tensor | None = None
+    dec_gate: Tensor | None = None
+    dec_cos: Tensor | None = None
+    dec_sin: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -363,4 +383,31 @@ class DecRowquant(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return self.rows * (4 if self.source == DEC_H else 1)
+
+
+OPCODE_DEC_GEMM = 9  # must match megakernel/src/h3.cuh
+DEC_QKV, DEC_OUT, DEC_W1, DEC_W2 = range(4)  # decoder linears
+DEC_BLOCKS, DEC_W_ROWS = 26, 4 * 2048 + 2 * 8192
+
+
+# DecGemmOp in ops/dec_gemm.cuh: one 128x128 int8 tile of a decoder linear and its epilogue
+@dataclass
+class DecGemm(Instruction):
+    linear: int  # s.instruction()[1]: DEC_QKV, DEC_OUT, DEC_W1 or DEC_W2
+    m: int       # s.instruction()[2]: row tile
+    n: int       # s.instruction()[3]: column tile
+    block: int   # s.instruction()[4]
+    eps: int     # s.instruction()[5]: qk norm eps as float32 bits
+    buffer: int  # s.instruction()[6]: which of the two q, k, v buffers
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_GEMM
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 4 if self.linear == DEC_W2 else 1
 
