@@ -52,6 +52,12 @@ DUMMIES = {
     "o_scales": ((56 * 128 // 64, 512), torch.uint8),
     "w_out_packed": ((128, 56 * 128 // 2), torch.uint8),
     "w_out_scales": ((56 * 128 // 64, 512), torch.uint8),
+    "w_fc1_packed": ((128, H // 2), torch.uint8),
+    "w_fc1_scales": ((H // 64, 512), torch.uint8),
+    "ffn_packed": ((128, 14336 // 2), torch.uint8),
+    "ffn_scales": ((14336 // 64, 512), torch.uint8),
+    "w_fc2_packed": ((128, 14336 // 2), torch.uint8),
+    "w_fc2_scales": ((14336 // 64, 512), torch.uint8),
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
@@ -101,6 +107,12 @@ class H3Globals(BaseGlobals):
     o_scales: Tensor | None = None
     w_out_packed: Tensor | None = None
     w_out_scales: Tensor | None = None
+    w_fc1_packed: Tensor | None = None
+    w_fc1_scales: Tensor | None = None
+    ffn_packed: Tensor | None = None
+    ffn_scales: Tensor | None = None
+    w_fc2_packed: Tensor | None = None
+    w_fc2_scales: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
@@ -278,6 +290,33 @@ class GemmOut(Gemm):
     @classmethod
     def opcode(cls) -> int:
         return OPCODE_GEMM_OUT
+
+
+OPCODE_GEMM_FC1 = 11  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmFc1(Gemm):
+    """GemmFc1Op: C = y @ W_fc1.T for 64 value | 64 gate rows of the repacked W_fc1,
+    epilogue value * silu(gate) -> NVFP4 chunk col_tile of ffn_packed / ffn_scales"""
+
+    gsf_bits: int  # s.instruction()[4]: float32 bits of the fc_out input global scale
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_FC1
+
+
+OPCODE_GEMM_FC2 = 12  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmFc2(GemmOut):
+    """GemmFc2Op: C = ffn @ W_fc2.T (K = 14336), epilogue x += gate_mlp[index[row]] * C in place (gate_off = 5H)"""
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_FC2
 
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh

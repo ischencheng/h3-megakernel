@@ -21,6 +21,8 @@ using config = megakernel::default_config;
 #define OPCODE_ATTN_SPARSE 8
 #define OPCODE_GEMM_QKV 9 // GEMM + QK-norm + RoPE epilogue
 #define OPCODE_GEMM_OUT 10 // GEMM + gated residual epilogue
+#define OPCODE_GEMM_FC1 11 // GEMM + SwiGLU + NVFP4 quantize epilogue
+#define OPCODE_GEMM_FC2 12 // GEMM + gated residual epilogue, as GEMM_OUT
 
 // constants for h3 architecture
 
@@ -67,6 +69,7 @@ struct globals_t {
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
+    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
@@ -106,6 +109,12 @@ struct globals_t {
     scales_t o_scales;
     packed_attn_t w_out_packed; // W_out fp4 [5376, 7168]
     scales_t w_out_scales;
+    packed_t w_fc1_packed; // W_fc1 fp4 [2 * 14336, 5376], rows repacked so each 128-row tile is 64 value | 64 gate
+    scales_t w_fc1_scales;
+    packed_ffn_t ffn_packed; // fp4 SwiGLU output, the fc_out input [S, 14336]
+    scales_t ffn_scales;
+    packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
+    scales_t w_fc2_scales;
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
