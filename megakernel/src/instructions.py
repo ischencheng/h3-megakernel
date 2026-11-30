@@ -58,6 +58,7 @@ DUMMIES = {
     "ffn_scales": ((14336 // 64, 512), torch.uint8),
     "w_fc2_packed": ((128, 14336 // 2), torch.uint8),
     "w_fc2_scales": ((14336 // 64, 512), torch.uint8),
+    "barriers": ((16, 1), torch.int32),  # replaced by scheduler.tensorize_instructions
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
@@ -113,6 +114,7 @@ class H3Globals(BaseGlobals):
     ffn_scales: Tensor | None = None
     w_fc2_packed: Tensor | None = None
     w_fc2_scales: Tensor | None = None
+    barriers: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
@@ -154,6 +156,8 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
+    wait = (0, 0)  # (producer opcode, count), words 30 and 31; set from the DAG by Schedule.set_waits
+
     @classmethod
     def opcode(cls) -> int:
         raise NotImplementedError

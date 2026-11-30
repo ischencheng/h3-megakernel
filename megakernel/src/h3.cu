@@ -53,6 +53,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::ffn_scales,
         &globals_t::w_fc2_packed,
         &globals_t::w_fc2_scales,
+        &globals_t::barriers,
         &globals_t::q,
         &globals_t::k,
         &globals_t::v,

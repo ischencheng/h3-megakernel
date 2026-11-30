@@ -170,6 +170,7 @@ struct GemmT : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every block load
+            wait_for_producers(g, s);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
             const auto &[A, SFA, B, SFB] = operands(g);
             for (int i = 0; i < K_STEPS; ++i) {
@@ -331,7 +332,10 @@ struct GemmT : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES + 1]); // empty sempahore
             }
-            if (kittens::laneid() == 0) kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
+            if (kittens::laneid() == 0) {
+                kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
+                signal_done(g, s);
+            }
             s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release output page to the next instruction
         }
     };

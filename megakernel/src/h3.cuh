@@ -70,6 +70,7 @@ struct globals_t {
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
+    using barriers_t = kittens::gl<int, 1, 1, -1, -1>; // [opcodes, row tiles] finished-instruction counts
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
@@ -115,6 +116,7 @@ struct globals_t {
     scales_t ffn_scales;
     packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
     scales_t w_fc2_scales;
+    barriers_t barriers; // cross-SM dependencies, wait_for_producers and signal_done helpers defined below
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
@@ -141,3 +143,34 @@ struct globals_t {
     dim3 block() { return dim3(config::NUM_THREADS); }
     int dynamic_shared_memory() { return config::DYNAMIC_SHARED_MEMORY; }
 };
+
+
+/* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
+// format is g.barriers[opcode][row_tile] and the value stored is the number of finished instructions of that op on the tile
+// so you might need this value to be a certain number before you can perform an op on the tile
+
+#define WAIT_OP_WORD 30
+#define WAIT_COUNT_WORD 31
+
+// called in loader and uses one thread. Needs to spin before producers are done
+template <typename globals>
+__device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int op = s.instruction()[WAIT_OP_WORD], count = s.instruction()[WAIT_COUNT_WORD];
+    if (op == 0) return;
+    const int *bar = &g.barriers[{0, 0, op, s.instruction()[1]}];
+    int done;
+    while (true) {
+        asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
+        if (done >= count) break;
+        __nanosleep(64);
+    }
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
+}
+
+// call in storer, increment the count for this tile
+template <typename globals>
+__device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
+    int *bar = &g.barriers[{0, 0, s.instruction()[0], s.instruction()[1]}];
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
+    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(bar) : "memory");
+}

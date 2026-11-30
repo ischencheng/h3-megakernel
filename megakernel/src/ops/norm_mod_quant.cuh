@@ -61,6 +61,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every TMA load
+            wait_for_producers(g, s);
             const int row_tile = s.instruction()[1]; // same 128 rows for every chunk; only the column tile changes
             for (int i = 0; i < 2 * NUM_CHUNKS; i++) { 
                 const int slot = i % INPUT_PAGES;
@@ -255,7 +256,10 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES + OUT_STAGES + stage]); // out_empty: slot can be rewritten
             }
-            if (kittens::laneid() == 0) kittens::tma::store_async_wait(); // stores landed in global
+            if (kittens::laneid() == 0) {
+                kittens::tma::store_async_wait(); // stores landed in global
+                signal_done(g, s);
+            }
             s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release staging page to the next instruction
         }
     };
