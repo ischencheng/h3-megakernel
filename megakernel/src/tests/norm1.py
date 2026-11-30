@@ -127,14 +127,15 @@ def gpu_ms(fn, warmup=3, iters=20):
     return start.elapsed_time(end) / iters
 
 
-def print_timings(globs):
-    """Per-warp cycle counts from globs.timings, only for NormModQuant instructions
+def print_timings(globs, op=None):
+    """Per-warp cycle counts from globs.timings, only for instructions of type op (default NormModQuant)
     Slots (megakernel/include/util.cuh:215): controller 0-4, loader start/end 5/6,
     storer 9/10, consumer warp w start/end 11+2w / 12+2w. Values are clock64()
     cycles since that SM's block started
     """
+    op = op or NormModQuant
     t = globs.timings.cpu().long()
-    is_op = globs.instructions[..., 0].cpu() == NormModQuant.opcode()
+    is_op = globs.instructions[..., 0].cpu() == op.opcode()
     rows = t[is_op]  # [num_norm_instructions, 128]
     if rows.numel() == 0:
         return
@@ -143,13 +144,13 @@ def print_timings(globs):
         d = (rows[:, b] - rows[:, a]).float()
         return f"median={d.median().item():8.0f}  max={d.max().item():8.0f}"
 
-    print(f"    timings over {rows.shape[0]} NormModQuant instructions (cycles):")
+    print(f"    timings over {rows.shape[0]} {op.__name__} instructions (cycles):")
     print(f"      controller (0->4): {span(0, 4)}")
     print(f"      loader     (5->6): {span(5, 6)}")
     print(f"      storer    (9->10): {span(9, 10)}")
     for w in range(8):  # NUM_CONSUMER_WARPS
         print(f"      consumer {w} ({11 + 2*w}->{12 + 2*w}): {span(11 + 2*w, 12 + 2*w)}")
-    print(f"      raw slots 0-26, first NormModQuant: {rows[0, :27].tolist()}")
+    print(f"      raw slots 0-26, first {op.__name__}: {rows[0, :27].tolist()}")
 
 
 def main():
