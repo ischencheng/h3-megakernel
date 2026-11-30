@@ -3,6 +3,7 @@
 #include "kittens.cuh"
 #include "config.cuh"
 #include "util.cuh"
+#include "tma.cuh"
 #include "controller/controller.cuh"
 #include "launcher.cuh"
 #include "storer.cuh"
@@ -116,7 +117,6 @@ __device__ inline void mk_internal(const globals &g) {
 #endif
 
     if (kittens::warpid() < config::NUM_CONSUMER_WARPS) {
-        kittens::warpgroup::increase_registers<config::CONSUMER_REGISTERS>();
         ::megakernel::consumer::main_loop<config, globals, ops...>(g, mks);
     } else {
         kittens::warpgroup::decrease_registers<config::NON_CONSUMER_REGISTERS>();

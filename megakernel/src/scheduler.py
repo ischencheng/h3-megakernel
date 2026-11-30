@@ -111,7 +111,7 @@ def assign_dag_to_sms(schedule: Schedule) -> list[list[Instruction]]:
     sm_count = globs.sm_count()
     sm_queues = [[] for _ in range(sm_count)]
 
-    sm_heap = [(0, i) for i in range(sm_count)]
+    sm_heap: list[tuple[float, int]] = [(0, i) for i in range(sm_count)]
     heapq.heapify(sm_heap)
 
     ready_nodes = [n for n in nodes if len(n.dependencies) == 0]
@@ -207,7 +207,7 @@ def wave_assign_to_sms(
 
     sm_queues = [[] for _ in range(sm_count)]
 
-    sm_heap = [(0, i) for i in range(sm_count)]
+    sm_heap: list[tuple[float, int]] = [(0, i) for i in range(sm_count)]
     heapq.heapify(sm_heap)
 
     for wave in waves:
@@ -257,6 +257,7 @@ def assign_to_sms(
     if schedule is not None:
         instructions = schedule.get_linear_instructions()
         sm_count = schedule.globs.sm_count()
+    assert instructions is not None and sm_count is not None, "pass a schedule, or instructions and sm_count"
 
     match mode:
         case "rr":
@@ -264,8 +265,10 @@ def assign_to_sms(
         case "zz":
             return zig_zag_assign_to_sms(instructions, sm_count)
         case "wave":
+            assert schedule is not None, "wave mode needs a schedule"
             return wave_assign_to_sms(schedule)
         case "dag":
+            assert schedule is not None, "dag mode needs a schedule"
             return assign_dag_to_sms(schedule)
         case "pool":
             assert memory_fraction is not None

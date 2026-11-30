@@ -6,6 +6,7 @@ Each Instruction subclass mirrors one C++ op: opcode() must match the op's
 words 1, 2, ... that the op reads with s.instruction()[1], [2], ...
 """
 
+import math
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -21,8 +22,9 @@ class BaseGlobals:
     device: torch.device
 
     def __post_init__(self):
-        self.instructions: Tensor | None = None
-        self.timings: Tensor | None = None
+        # set by scheduler.tensorize_instructions
+        self.instructions: Tensor
+        self.timings: Tensor
 
     def sm_count(self) -> int:
         return torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -42,6 +44,31 @@ DUMMIES = {
     "w_packed": ((128, H // 2), torch.uint8),
     "w_scales": ((H // 64, 512), torch.uint8),
     "gemm_out": ((128, 128), torch.bfloat16),
+    "q": ((64, 56 * 128), torch.bfloat16),
+    "k": ((64, 56 * 128), torch.bfloat16),
+    "v": ((64, 56 * 128), torch.bfloat16),
+    "q_pooled": ((56, 1, 128), torch.float32),
+    "k_pooled": ((56, 1, 128), torch.float32),
+    "v_pooled": ((56, 1, 128), torch.float32),
+    "tile_sizes": ((1,), torch.int32),
+    "q_fp4": ((56, 128, 64), torch.uint8),
+    "q_sf": ((56, 128, 8), torch.uint8),
+    "k_fp4": ((56, 128, 64), torch.uint8),
+    "k_sf": ((56, 128, 8), torch.uint8),
+    "v_fp4": ((56, 128, 64), torch.uint8),
+    "v_sf": ((56, 128, 8), torch.uint8),
+    "q2k_idx": ((56, 1, 1), torch.int32),
+    "q2k_num": ((56, 1), torch.int32),
+    "q2k_quad": ((56, 1, 1), torch.uint8),
+    "vsa_scores": ((56, 1, 1), torch.float32),
+    "attn_q": ((1, 128, 64), torch.uint8),
+    "attn_q_scales": ((2, 512), torch.uint8),
+    "attn_k": ((1, 128, 64), torch.uint8),
+    "attn_k_scales": ((2, 512), torch.uint8),
+    "attn_vt": ((1, 128, 64), torch.uint8),
+    "attn_vt_scales": ((2, 512), torch.uint8),
+    "kv_valid": ((2,), torch.int32),
+    "attn_out": ((1, 128, 128), torch.bfloat16),
 }
 
 
@@ -58,6 +85,31 @@ class H3Globals(BaseGlobals):
     w_packed: Tensor | None = None
     w_scales: Tensor | None = None
     gemm_out: Tensor | None = None
+    q: Tensor | None = None
+    k: Tensor | None = None
+    v: Tensor | None = None
+    q_pooled: Tensor | None = None
+    k_pooled: Tensor | None = None
+    v_pooled: Tensor | None = None
+    tile_sizes: Tensor | None = None
+    q_fp4: Tensor | None = None
+    q_sf: Tensor | None = None
+    k_fp4: Tensor | None = None
+    k_sf: Tensor | None = None
+    v_fp4: Tensor | None = None
+    v_sf: Tensor | None = None
+    q2k_idx: Tensor | None = None
+    q2k_num: Tensor | None = None
+    q2k_quad: Tensor | None = None
+    vsa_scores: Tensor | None = None
+    attn_q: Tensor | None = None
+    attn_q_scales: Tensor | None = None
+    attn_k: Tensor | None = None
+    attn_k_scales: Tensor | None = None
+    attn_vt: Tensor | None = None
+    attn_vt_scales: Tensor | None = None
+    kv_valid: Tensor | None = None
+    attn_out: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -72,6 +124,7 @@ class H3Globals(BaseGlobals):
         return [self.instructions, self.timings, *tensors]
 
 
+@dataclass
 class Instruction:
     @classmethod
     def opcode(cls) -> int:
@@ -183,3 +236,112 @@ class Gemm(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh
+VSA_Q, VSA_K, VSA_V = 1, 2, 4  # tensor bits of VsaPool
+
+
+# VsaPoolOp in ops/vsa_pool.cuh: mean of one 64-token tile of q, k or v for a range of heads
+@dataclass
+class VsaPool(Instruction):
+    tile: int     # s.instruction()[1]
+    head0: int    # s.instruction()[2]
+    heads: int    # s.instruction()[3]
+    tensors: int  # s.instruction()[4]: VSA_Q | VSA_K | VSA_V
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_VSA_POOL
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return self.heads * bin(self.tensors).count("1")
+
+
+OPCODE_ATTN_QUANT = 6  # must match megakernel/src/h3.cuh
+
+
+# AttnQuantOp in ops/attn_quant.cuh: nvfp4 q, k and v of one 128-token block for a range of heads
+@dataclass
+class AttnQuant(Instruction):
+    block: int    # s.instruction()[1]
+    head0: int    # s.instruction()[2]
+    heads: int    # s.instruction()[3]
+    tensors: int  # s.instruction()[4]: VSA_Q | VSA_K | VSA_V
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_QUANT
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return self.heads * bin(self.tensors).count("1")
+
+
+OPCODE_VSA_SELECT = 7  # must match megakernel/src/h3.cuh
+
+
+# VsaSelectOp in ops/vsa_select.cuh: tile scores, top-k and block lists of 8 query blocks of one head
+@dataclass
+class VsaSelect(Instruction):
+    head: int     # s.instruction()[1]
+    block0: int   # s.instruction()[2]
+    flags: int    # s.instruction()[3]: EXEMPT | DENSE | SCORES
+    prefix: int   # s.instruction()[4]: prefix tiles, their rows stay dense
+    spans: tuple  # s.instruction()[5] = 3 x spans, then (start, end, k) per top-k region
+
+    EXEMPT, DENSE, SCORES = 1, 2, 4
+
+    @classmethod
+    def spans_for(cls, tiles, prefix, video_spans, span_sparsities, sparsity, exempt):
+        # flags and spans that select what fastvideo's _build_block_mask selects
+        if sparsity <= 0.0:
+            span_sparsities = (0.0,) * len(video_spans)
+        ks = [max(1, min(math.ceil((1 - s) * (end - start)), end - start))
+              for (start, end), s in zip(video_spans, span_sparsities)]
+        if all(k == end - start for k, (start, end) in zip(ks, video_spans)):
+            return cls.DENSE, ()
+        if exempt or prefix == 0:
+            return cls.EXEMPT, tuple(v for (start, end), k in zip(video_spans, ks) for v in (start, end, k))
+        return 0, (0, tiles, min(ks[0] + prefix, tiles))  # prefix keys compete in one top-k
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_VSA_SELECT
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0
+
+
+OPCODE_ATTN_SPARSE = 8  # must match megakernel/src/h3.cuh
+
+
+# AttnSparseOp in ops/attn_sparse.cuh: one 128-row query block of one head over its KV block list (FP4, SageAttention3 numerics)
+@dataclass
+class AttnSparse(Instruction):
+    head: int             # s.instruction()[1]
+    q_block: int          # s.instruction()[2]
+    scale_log2_bits: int  # s.instruction()[3]: float32 bits of softmax_scale * log2(e)
+    num_blocks: int       # s.instruction()[4]: schedule cost only; the kernel reads q2k_num
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_SPARSE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return float(self.num_blocks)

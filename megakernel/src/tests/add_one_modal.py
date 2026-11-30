@@ -1,4 +1,3 @@
-import sys
 import modal
 from pathlib import Path
 

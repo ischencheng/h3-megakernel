@@ -2,6 +2,7 @@
 Norm Mod Quant
 """
 
+import os
 import struct
 import sys
 from pathlib import Path
@@ -44,6 +45,7 @@ def build():
             "--expt-relaxed-constexpr",
             "-Xcompiler=-fno-strict-aliasing",
             "-Xcompiler=-Wno-psabi",
+            *os.environ.get("H3MK_NVCC_FLAGS", "").split(),  # e.g. -Xptxas=-v for register counts
         ],
         extra_cflags=["-std=c++20"],
         extra_ldflags=["-lcuda"],

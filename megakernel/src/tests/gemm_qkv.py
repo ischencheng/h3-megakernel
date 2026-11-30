@@ -1,4 +1,4 @@
-"""Test for the NVFP4 GEMM at QKV shape: C[S, 3H] = y[S, H] @ W_qkv[3H, H].T
+"""Test for the NVFP4 GEMM at QKV shape: C[S, 3 * 7168] = y[S, 5376] @ W_qkv[3 * 7168, 5376].T
 Reference: FlashInfer mm_fp4, what FastVideo's NVFP4 linear calls (fastvideo/layers/quantization/nvfp4_config.py:717)
 """
 
@@ -12,7 +12,7 @@ from norm1 import build, gpu_ms, print_timings
 from instructions import Gemm, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
-H, N = 5376, 3 * 5376  # K = hidden, N = Q + K + V
+H, N = 5376, 3 * 56 * 128  # K = hidden, N = Q + K + V at 56 heads x 128 (minimax_h3.py to_q/to_k/to_v)
 TILE = 128
 
 

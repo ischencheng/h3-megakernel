@@ -73,7 +73,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], chunk); // full[slot] completes when this many bytes land
 
                 // load the relevant 128 row x 64 col chunk from the hidden_t x in globals into the page (shared memory)
-                kittens::tma::load_async(chunk, g.x, {0, 0, row_tile, i % NUM_CHUNKS}, s.semaphores()[slot]);
+                megakernel::tma::load_async(chunk, g.x, {0, 0, row_tile, i % NUM_CHUNKS}, s.semaphores()[slot]);
             }
         }
     };

@@ -32,7 +32,7 @@ struct AddOneOp : megakernel::NoOp<config> {
             s.wait_page_ready(pid); // wait for the previous instruction to free it
             auto &tile = *reinterpret_cast<kittens::st_bf<128, 64> *>(s.pages[pid].data);
             kittens::tma::expect(s.semaphores()[0], tile); // expect one tile's worth of bytes
-            kittens::tma::load_async(tile, g.input_weights,
+            megakernel::tma::load_async(tile, g.input_weights,
                                      {0, 0, s.instruction()[1], s.instruction()[2]}, // tile row, tile col
                                      s.semaphores()[0]);
         } else if (lane < config::NUM_PAGES) {

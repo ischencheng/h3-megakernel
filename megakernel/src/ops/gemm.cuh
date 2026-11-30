@@ -54,10 +54,10 @@ struct GemmOp : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], a, b, sfa, sfb); // once everything loaded
 
                 /* load inputs to gemm */
-                kittens::tma::load_async(a, g.packed, {0, 0, row_tile, i}, s.semaphores()[slot]);
-                kittens::tma::load_async(b, g.w_packed, {0, 0, col_tile, i}, s.semaphores()[slot]);
-                kittens::tma::load_async(sfa, g.scales, {0, 0, row_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
-                kittens::tma::load_async(sfb, g.w_scales, {0, 0, col_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(a, g.packed, {0, 0, row_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(b, g.w_packed, {0, 0, col_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfa, g.scales, {0, 0, row_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb, g.w_scales, {0, 0, col_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
             }
         }
     };

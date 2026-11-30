@@ -5,6 +5,10 @@
 #include "ops/add_one.cuh"
 #include "ops/norm_mod_quant.cuh"
 #include "ops/gemm.cuh"
+#include "ops/vsa_pool.cuh"
+#include "ops/attn_quant.cuh"
+#include "ops/vsa_select.cuh"
+#include "ops/attn_sparse.cuh"
 #include "pyutils/pyutils.cuh"
 #include <cute/arch/mma_sm120.hpp> // CUTLASS's NVFP4 mma
 
@@ -20,7 +24,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // name: python func name
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
-                                      AddOneOp, NormModQuantOp, GemmOp>>(
+                                      AddOneOp, NormModQuantOp, GemmOp, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -34,5 +38,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::scales,
         &globals_t::w_packed,
         &globals_t::w_scales,
-        &globals_t::gemm_out);
+        &globals_t::gemm_out,
+        &globals_t::q,
+        &globals_t::k,
+        &globals_t::v,
+        &globals_t::q_pooled,
+        &globals_t::k_pooled,
+        &globals_t::v_pooled,
+        &globals_t::tile_sizes,
+        &globals_t::q_fp4,
+        &globals_t::q_sf,
+        &globals_t::k_fp4,
+        &globals_t::k_sf,
+        &globals_t::v_fp4,
+        &globals_t::v_sf,
+        &globals_t::q2k_idx,
+        &globals_t::q2k_num,
+        &globals_t::q2k_quad,
+        &globals_t::vsa_scores,
+        &globals_t::attn_q,
+        &globals_t::attn_q_scales,
+        &globals_t::attn_k,
+        &globals_t::attn_k_scales,
+        &globals_t::attn_vt,
+        &globals_t::attn_vt_scales,
+        &globals_t::kv_valid,
+        &globals_t::attn_out);
 }
