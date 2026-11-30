@@ -29,3 +29,13 @@ __device__ inline void dep_signal(const globals &g, const int *ins) {
         if (c) asm volatile("red.release.gpu.global.add.s32 [%0], %1;" :: "l"(g.counters.raw_ptr + c - 1), "r"(1) : "memory");
     }
 }
+
+// for ops whose consumers read global memory themselves: lane 0 spins, then every lane acquires the counter
+template <typename globals>
+__device__ inline void dep_wait_warp(const globals &g, const int *ins) {
+    if (ins[DEP_COUNT] == 0) return;
+    if (kittens::laneid() == 0) dep_wait(g, ins);
+    __syncwarp();
+    int seen;
+    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(seen) : "l"(g.counters.raw_ptr + ins[DEP_WAIT]) : "memory");
+}

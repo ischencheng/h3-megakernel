@@ -61,6 +61,14 @@ DUMMIES = {
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
     "counters": ((1,), torch.int32),
+    "dec_x": ((128, 2048), torch.float32),
+    "dec_norm": ((2, 2048), torch.float32),
+    "dec_o": ((1, 128, 32, 64), torch.float16),
+    "dec_h": ((128, 8192), torch.float16),
+    "dec_a": ((128, 2048), torch.uint8),
+    "dec_s": ((128,), torch.float32),
+    "dec_a_ffn": ((128, 8192), torch.uint8),
+    "dec_s_ffn": ((128,), torch.float32),
 }
 
 
@@ -95,6 +103,14 @@ class H3Globals(BaseGlobals):
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
     counters: Tensor | None = None
+    dec_x: Tensor | None = None
+    dec_norm: Tensor | None = None
+    dec_o: Tensor | None = None
+    dec_h: Tensor | None = None
+    dec_a: Tensor | None = None
+    dec_s: Tensor | None = None
+    dec_a_ffn: Tensor | None = None
+    dec_s_ffn: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -322,4 +338,29 @@ class VsaSelect(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_DEC_ROWQUANT = 8  # must match megakernel/src/h3.cuh
+DEC_X_NORM1, DEC_O, DEC_X_NORM2, DEC_H = range(4)  # rowquant sources
+
+
+# DecRowquantOp in ops/dec_rowquant.cuh: norm, rotation and int8 quantize of 128 decoder rows
+@dataclass
+class DecRowquant(Instruction):
+    row0: int    # s.instruction()[1]
+    rows: int    # s.instruction()[2]
+    source: int  # s.instruction()[3]: DEC_X_NORM1, DEC_O, DEC_X_NORM2 or DEC_H
+    block: int   # s.instruction()[4]: picks the norm weights
+    eps: int     # s.instruction()[5]: norm eps as float32 bits
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_ROWQUANT
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return self.rows * (4 if self.source == DEC_H else 1)
 
