@@ -40,6 +40,9 @@ image = (
     .add_local_dir(HERE, "/root/baseline", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "harness", "/root/h3mk/harness", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "stages", "/root/h3mk/stages", ignore=["**/__pycache__/**"])
+    # the h3 megakernel, for the video decoder in one launch (stages/video_decoder/megakernel.py)
+    .add_local_dir(HERE.parent / "megakernel", "/root/h3mk/megakernel", ignore=["**/__pycache__/**", "results/**"])
+    .add_local_dir(HERE.parent / "ThunderKittens" / "include", "/root/h3mk/ThunderKittens/include")
 )
 app = modal.App("h3mk-fastvideo")
 

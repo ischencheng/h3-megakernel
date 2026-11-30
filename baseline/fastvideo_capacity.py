@@ -73,7 +73,7 @@ def main():
                              "with --arms, every arm after the warmup does")
     parser.add_argument("--arms", nargs="+", default=None,
                         help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
-                             "mlp_one_launch (mlp_swap.py) or fastvideo, fused (vae_swap.py)")
+                             "mlp_one_launch (mlp_swap.py) or fastvideo, fused, megakernel (vae_swap.py)")
     parser.add_argument("--swap", choices=("mlp", "vae"), default="mlp",
                         help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py)")
     parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
