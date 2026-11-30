@@ -2,6 +2,7 @@
 
 #pragma once
 #include "../h3.cuh"
+#include "../deps.cuh"
 
 struct VsaSelectOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_VSA_SELECT;
@@ -108,6 +109,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
+            dep_wait(g, s.instruction());
             const int h = s.instruction()[1], first = 2 * s.instruction()[2];
             const int tiles = g.k_pooled.rows(), n = num_chunks(tiles);
             const float *qsrc = g.q_pooled.raw_ptr + ((size_t)h * tiles + first) * H3_HEAD_DIM;
@@ -186,35 +188,36 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                 }
             }
             s.warp_finish_page(qpid, 1);
-            if (!active) return;
+            if (active) {
+                const uint32_t sel0 = select_row(ins, key0, 2 * m, tiles, lane);
+                const uint32_t sel1 = select_row(ins, key1, 2 * m + 1, tiles, lane);
 
-            const uint32_t sel0 = select_row(ins, key0, 2 * m, tiles, lane);
-            const uint32_t sel1 = select_row(ins, key1, 2 * m + 1, tiles, lane);
-
-            // even lane holds block 16 c + lane / 2 (columns 32 c + lane, +1), listed from the last block down
-            int *idx = g.q2k_idx.raw_ptr + ((size_t)h * blocks + m) * blocks;
-            uint8_t *quads = reinterpret_cast<uint8_t *>(g.q2k_quad.raw_ptr) + ((size_t)h * blocks + m) * blocks;
-            int count = 0;
-            #pragma unroll
-            for (int c = MAX_CHUNKS - 1; c >= 0; --c) {
-                if (c < n) {
-                    const uint32_t a0 = (sel0 >> c) & 1, a1 = (sel1 >> c) & 1;
-                    const uint32_t b0 = __shfl_down_sync(0xffffffffu, a0, 1), b1 = __shfl_down_sync(0xffffffffu, a1, 1);
-                    const uint32_t quad = (lane & 1) ? 0u : (a0 | b0 << 1 | a1 << 2 | b1 << 3);
-                    const uint32_t found = __ballot_sync(0xffffffffu, quad != 0);
-                    if (quad) {
-                        const int pos = count + __popc(found >> (lane + 1));
-                        idx[pos] = KEYS / 2 * c + lane / 2;
-                        quads[pos] = quad;
+                // even lane holds block 16 c + lane / 2 (columns 32 c + lane, +1), listed from the last block down
+                int *idx = g.q2k_idx.raw_ptr + ((size_t)h * blocks + m) * blocks;
+                uint8_t *quads = reinterpret_cast<uint8_t *>(g.q2k_quad.raw_ptr) + ((size_t)h * blocks + m) * blocks;
+                int count = 0;
+                #pragma unroll
+                for (int c = MAX_CHUNKS - 1; c >= 0; --c) {
+                    if (c < n) {
+                        const uint32_t a0 = (sel0 >> c) & 1, a1 = (sel1 >> c) & 1;
+                        const uint32_t b0 = __shfl_down_sync(0xffffffffu, a0, 1), b1 = __shfl_down_sync(0xffffffffu, a1, 1);
+                        const uint32_t quad = (lane & 1) ? 0u : (a0 | b0 << 1 | a1 << 2 | b1 << 3);
+                        const uint32_t found = __ballot_sync(0xffffffffu, quad != 0);
+                        if (quad) {
+                            const int pos = count + __popc(found >> (lane + 1));
+                            idx[pos] = KEYS / 2 * c + lane / 2;
+                            quads[pos] = quad;
+                        }
+                        count += __popc(found);
                     }
-                    count += __popc(found);
                 }
+                for (int p = count + lane; p < blocks; p += KEYS) { // unused list entries are zero
+                    idx[p] = 0;
+                    quads[p] = 0;
+                }
+                if (lane == 0) g.q2k_num.raw_ptr[(size_t)h * blocks + m] = count;
             }
-            for (int p = count + lane; p < blocks; p += KEYS) { // unused list entries are zero
-                idx[p] = 0;
-                quads[p] = 0;
-            }
-            if (lane == 0) g.q2k_num.raw_ptr[(size_t)h * blocks + m] = count;
+            dep_signal(g, s.instruction());
         }
     };
 };

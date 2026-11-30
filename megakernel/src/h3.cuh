@@ -19,6 +19,12 @@ using config = megakernel::default_config;
 #define OPCODE_ATTN_QUANT 6
 #define OPCODE_VSA_SELECT 7
 
+// instruction words 26-31 hold the cross-sm dependencies, see deps.cuh
+#define DEP_WAIT 26 // counter to wait on
+#define DEP_COUNT 27 // count it must reach, 0 for no wait
+#define DEP_SIGNAL 28 // counters to add one to when done, stored + 1, 0 for none
+#define DEP_SIGNALS 4
+
 // constants for h3 architecture
 
 #define RTX6000_SM_COUNT 188
@@ -71,6 +77,7 @@ struct globals_t {
     using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
     using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
     using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
+    using counters_t = kittens::gl<int, 1, 1, 1, -1>; // [counters]
 
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
@@ -99,6 +106,7 @@ struct globals_t {
     counts_t q2k_num;
     fp4_rows_t q2k_quad; // which 64x64 quarters of each listed block, bits 1 2 4 8
     scores_t vsa_scores; // pooled q . k / sqrt(128), for the gate branch
+    counters_t counters; // dependency counters, zeroed before each launch
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x

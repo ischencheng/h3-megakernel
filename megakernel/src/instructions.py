@@ -60,6 +60,7 @@ DUMMIES = {
     "q2k_num": ((56, 1), torch.int32),
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
+    "counters": ((1,), torch.int32),
 }
 
 
@@ -93,6 +94,7 @@ class H3Globals(BaseGlobals):
     q2k_num: Tensor | None = None
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
+    counters: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -107,10 +109,22 @@ class H3Globals(BaseGlobals):
         return [self.instructions, self.timings, *tensors]
 
 
+DEP_WAIT, DEP_SIGNALS = 26, 4  # must match megakernel/src/h3.cuh
+
+
 class Instruction:
+    wait = (0, 0)  # (counter, count) to reach before running, count 0 for no wait
+    signal = ()    # counters to add one to when done
+
     @classmethod
     def opcode(cls) -> int:
         raise NotImplementedError
+
+    def deps(self, wait=(0, 0), signal=()):
+        # cross-sm dependencies in globs.counters, see megakernel/src/deps.cuh
+        assert len(signal) <= DEP_SIGNALS
+        self.wait, self.signal = tuple(wait), tuple(signal)
+        return self
 
     @classmethod
     def tags(cls) -> dict[str, Any]:
@@ -135,6 +149,10 @@ class Instruction:
                 words.append(0)
             else:
                 raise ValueError(f"Unsupported field type: {attr}")
+        if self.wait[1] or self.signal:  # words 26-31, see h3.cuh
+            assert len(words) <= DEP_WAIT
+            words += [0] * (DEP_WAIT - len(words)) + list(self.wait)
+            words += [c + 1 for c in self.signal] + [0] * (DEP_SIGNALS - len(self.signal))
         return words
 
 
@@ -304,3 +322,4 @@ class VsaSelect(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
