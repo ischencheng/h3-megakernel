@@ -248,6 +248,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 kittens::wait(s.semaphores()[K_FULL + stage], phase);
                 if (my_quarters == 0) {
                     kittens::wait(s.semaphores()[V_FULL + stage], phase);
+                    fence_reads_before_tma();
                     __syncwarp();
                     kittens::warp::arrive(s.semaphores()[KV_EMPTY + stage]);
                     if (last_use) {
@@ -263,6 +264,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 #pragma unroll
                 for (int chunk = 0; chunk < 2; ++chunk)
                     mma_row(score, q_frag[chunk], q_scale[chunk], k_smem, frag[chunk], sf_lane, chunk);
+                fence_reads_before_tma();
                 __syncwarp();
                 if (last_use) s.warp_finish_page(k_pid, 1);
 
@@ -352,6 +354,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                     const uint32_t p_scale = p_scale_frag(group_scale[frag_col & 1][2 * chunk], group_scale[frag_col & 1][2 * chunk + 1], frag_col);
                     mma_row(output, p_frag, p_scale, v_smem, frag[chunk], sf_lane, chunk);
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[KV_EMPTY + stage]);
                 if (last_use) s.warp_finish_page(v_pid, 1);

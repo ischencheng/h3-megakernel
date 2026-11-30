@@ -62,16 +62,20 @@ struct globals_t {
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
     using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
-    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
-    using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [2 * layers, 5376], row 2 * layer + norm (0 = norm1, 1 = norm2)
+    using adaln_table_t = kittens::gl<kittens::bf16, 1, -1, -1, -1>; // [layers, unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
-    using barriers_t = kittens::gl<int, 1, 1, -1, -1>; // [opcodes, row tiles] finished-instruction counts
-    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
+    using barriers_t = kittens::gl<int, 1, -1, -1, -1>; // [layers, opcodes, indices + 1] finished-instruction counts
+    using w_packed_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [layers, N, 2688] fp4 weights, K = 5376
+    using w_packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [layers, N, 3584], K = 7168
+    using w_packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [layers, N, 7168], K = 14336
+    using w_scales_t = kittens::gl<kittens::bf16, 1, -1, -1, 256, kittens::sv_bf<256>>; // [layers, N / 128 * K / 64, 512 bytes]
+    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HEAD_DIM>; // [layers, 128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
     using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
@@ -96,26 +100,26 @@ struct globals_t {
     test_t output_weights; // DO NOT USE
 
     hidden_t x; // hidden weights of Dit
-    hidden_col_t norm_weight_vec; // weights per dim for RMS norm
+    hidden_col_t norm_weight_vec; // weights per dim for RMS norm, norm1 and norm2 of every layer
     adaln_table_t adaln_table; // AdaLN modulation table, one row per unique timestep
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
     scales_t scales; // output for norm mod quant op
-    packed_t w_packed; // W_qkv fp4 info
-    scales_t w_scales; // W_qkv scale factors for dequantization
+    w_packed_t w_packed; // W_qkv fp4 info
+    w_scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
     head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
     rope_t rope_cos, rope_sin;
     packed_attn_t o_packed; // fp4 attention output, the to_out input [S, 7168]
     scales_t o_scales;
-    packed_attn_t w_out_packed; // W_out fp4 [5376, 7168]
-    scales_t w_out_scales;
-    packed_t w_fc1_packed; // W_fc1 fp4 [2 * 14336, 5376], rows repacked so each 128-row tile is 64 value | 64 gate
-    scales_t w_fc1_scales;
+    w_packed_attn_t w_out_packed; // W_out fp4 [5376, 7168]
+    w_scales_t w_out_scales;
+    w_packed_t w_fc1_packed; // W_fc1 fp4 [2 * 14336, 5376], rows repacked so each 128-row tile is 64 value | 64 gate
+    w_scales_t w_fc1_scales;
     packed_ffn_t ffn_packed; // fp4 SwiGLU output, the fc_out input [S, 14336]
     scales_t ffn_scales;
-    packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
-    scales_t w_fc2_scales;
+    w_packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
+    w_scales_t w_fc2_scales;
     barriers_t barriers; // cross-SM dependencies, wait_for_producers and signal_done helpers defined below
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
@@ -145,19 +149,39 @@ struct globals_t {
 };
 
 
-/* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
-// format is g.barriers[opcode][row_tile] and the value stored is the number of finished instructions of that op on the tile
-// so you might need this value to be a certain number before you can perform an op on the tile
+// Call after reading a shared-memory page with normal loads and before giving it back (an "empty" arrive or
+// finish_page) to a loader that refills it with TMA. TMA writes through the async proxy, which is not ordered
+// with our generic-proxy reads by the semaphore alone, so without this the refill can land mid-read.
+// (NORM was nondeterministic at 37710 rows without it.)
+__device__ inline void fence_reads_before_tma() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
 
-#define WAIT_OP_WORD 30
+/* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
+// format is g.barriers[layer][opcode][index] and the value stored is the number of finished instructions of that op
+// for that index, so you might need this value to be a certain number before you can perform an op on the tile.
+// The last index column counts every instruction of the op in the layer ("all").
+// Words 28-31 of every instruction are reserved for this; scheduler.py fills them from the DAG:
+//   28: signal index, the counter this instruction adds 1 to when it finishes
+//   29: layer
+//   30: wait = producer opcode (bits 0-7) | WAIT_PREV_LAYER (bit 8) | wait index << 9 (-1 = all of that op)
+//   31: wait count
+
+#define SIGNAL_INDEX_WORD 28
+#define LAYER_WORD 29
+#define WAIT_WORD 30
 #define WAIT_COUNT_WORD 31
+#define WAIT_PREV_LAYER (1 << 8) // producer is in the previous layer, e.g. NORM1 waiting on the last block's FC2
 
 // called in loader and uses one thread. Needs to spin before producers are done
 template <typename globals>
 __device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
-    const int op = s.instruction()[WAIT_OP_WORD], count = s.instruction()[WAIT_COUNT_WORD];
+    const int wait = s.instruction()[WAIT_WORD], count = s.instruction()[WAIT_COUNT_WORD];
+    const int op = wait & 0xff;
     if (op == 0) return;
-    const int *bar = &g.barriers[{0, 0, op, s.instruction()[1]}];
+    const int layer = s.instruction()[LAYER_WORD] - ((wait & WAIT_PREV_LAYER) ? 1 : 0);
+    const int index = wait >> 9; // arithmetic shift keeps -1
+    const int *bar = &g.barriers[{0, layer, op, index < 0 ? g.barriers.cols() - 1 : index}];
     int done;
     while (true) {
         asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
@@ -167,10 +191,13 @@ __device__ inline void wait_for_producers(const globals &g, megakernel::state<co
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
 }
 
-// call in storer, increment the count for this tile
+// call in storer, increment this instruction's counter and its op's "all" counter
 template <typename globals>
 __device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
-    int *bar = &g.barriers[{0, 0, s.instruction()[0], s.instruction()[1]}];
+    const int layer = s.instruction()[LAYER_WORD], op = s.instruction()[0];
+    int *bar = &g.barriers[{0, layer, op, s.instruction()[SIGNAL_INDEX_WORD]}];
+    int *all = &g.barriers[{0, layer, op, g.barriers.cols() - 1}];
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
     asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(bar) : "memory");
+    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(all) : "memory");
 }

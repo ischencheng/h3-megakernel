@@ -5,6 +5,7 @@ Only the imports and the model type hints changed.
 """
 
 import heapq
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -16,6 +17,10 @@ from instructions import (
 )
 
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
+# words reserved for cross-SM dependencies, must match h3.cuh
+SIGNAL_INDEX_WORD, LAYER_WORD, WAIT_WORD, WAIT_COUNT_WORD = 28, 29, 30, 31
+WAIT_PREV_LAYER = 1 << 8
+NUM_OPCODES = 16  # rows of barriers per layer, every opcode in h3.cuh is below this
 TIMING_SLOTS = 128 # timing output for measuring performance
 
 
@@ -60,6 +65,33 @@ class Schedule:
     def get_linear_instructions(self):
         # NOTE: assumes this is in topological order
         return [node.instruction for node in self.dag_nodes]
+
+    def set_waits(self):
+        """Barrier words of every instruction from the DAG (layout in h3.cuh).
+        A node waits on one producer op, in its own layer or the one before. Its dependencies must be either
+        every instruction of that op counted under one slot (e.g. NORM row 5 -> QKV tiles of row 5), or every
+        instruction of that op in the layer (wait index -1); a subset would be released early."""
+        def key(ins):
+            return ins.opcode(), ins.layer
+        per_slot = Counter((*key(n.instruction), n.instruction.slot()) for n in self.dag_nodes)
+        per_op = Counter(key(n.instruction) for n in self.dag_nodes)
+        for node in self.dag_nodes:
+            ins = node.instruction
+            ins.signal_index = ins.slot()
+            ins.wait = None
+            if not node.dependencies:
+                continue
+            producers = {key(d.instruction) for d in node.dependencies}
+            assert len(producers) == 1, f"{ins} waits on several ops {producers}; chain them in the DAG"
+            op, layer = producers.pop()
+            assert layer in (ins.layer, ins.layer - 1), f"{ins} waits on layer {layer}"
+            slots = {d.instruction.slot() for d in node.dependencies}
+            count = len(node.dependencies)
+            if len(slots) == 1 and count == per_slot[(op, layer, *slots)]:
+                ins.wait = (op, layer, slots.pop(), count)
+            else:
+                assert count == per_op[(op, layer)], f"{ins} waits on some but not all of op {op}"
+                ins.wait = (op, layer, -1, count)
 
     def smart_assign_to_sms(self):
         return assign_dag_to_sms(self)
@@ -255,6 +287,7 @@ def assign_to_sms(
     memory_fraction: float | None = None,
 ):
     if schedule is not None:
+        schedule.set_waits()
         instructions = schedule.get_linear_instructions()
         sm_count = schedule.globs.sm_count()
     assert instructions is not None and sm_count is not None, "pass a schedule, or instructions and sm_count"
@@ -281,9 +314,16 @@ def assign_to_sms(
 
 def serialize_and_pad(instruction: Instruction):
     serialized = instruction.serialize()
-    num_padding = INTS_PER_INSTRUCTION - len(serialized)
-    assert num_padding >= 0
-    return serialized + [0] * num_padding
+    assert len(serialized) <= SIGNAL_INDEX_WORD, "op fields run into the reserved barrier words 28-31"
+    words = serialized + [0] * (INTS_PER_INSTRUCTION - len(serialized))
+    words[SIGNAL_INDEX_WORD] = instruction.signal_index
+    words[LAYER_WORD] = instruction.layer
+    if instruction.wait is not None:
+        op, layer, index, count = instruction.wait
+        prev = WAIT_PREV_LAYER if layer == instruction.layer - 1 else 0
+        words[WAIT_WORD] = op | prev | (index << 9)  # index -1 stays negative, h3.cuh shifts it back
+        words[WAIT_COUNT_WORD] = count
+    return words
 
 
 def tensorize_instructions(
@@ -312,5 +352,12 @@ def tensorize_instructions(
         device=device,
     )
 
+    # Hazy's barriers: [layers, opcodes, slots + 1], the last column counts all of an op; zero before every launch
+    instructions = [ins for queue in instruction_queues for ins in queue]
+    layers = 1 + max(ins.layer for ins in instructions)
+    slots = 1 + max(ins.signal_index for ins in instructions)
+    barriers = torch.zeros([layers, NUM_OPCODES, slots + 1], dtype=torch.int32, device=device)
+
     globs.instructions = serialized
     globs.timings = timings
+    globs.barriers = barriers

@@ -92,6 +92,7 @@ struct VsaPoolOp : megakernel::NoOp<config> {
                         acc.y += x.y;
                     }
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[PAGES + slot]); // empty
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last chunk in this page

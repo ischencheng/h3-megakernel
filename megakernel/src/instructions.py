@@ -7,7 +7,7 @@ words 1, 2, ... that the op reads with s.instruction()[1], [2], ...
 """
 
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 import torch
@@ -156,7 +156,16 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
-    wait = (0, 0)  # (producer opcode, count), words 30 and 31; set from the DAG by Schedule.set_waits
+    # word 29; keyword-only so subclasses keep their positional fields, e.g. Gemm(r, c, alpha_bits, layer=3)
+    layer: int = field(default=0, kw_only=True)
+
+    # words 28, 30, 31, set from the DAG by scheduler.Schedule.set_waits (layout in h3.cuh)
+    signal_index = 0  # the barrier counter this instruction adds 1 to when it finishes
+    wait = None       # (producer opcode, producer layer, wait index or -1 for all of that op, count)
+
+    def slot(self) -> int:
+        # the index this instruction's output is counted under: its 128-row tile for NORM and the GEMMs
+        return getattr(self, "row_tile", 0)
 
     @classmethod
     def opcode(cls) -> int:
@@ -174,8 +183,10 @@ class Instruction:
     def serialize(self) -> list[int]:
         # [opcode, field1, field2, ...]; tuples/lists become [len, *items]
         words = [self.opcode()]
-        for field in fields(self):
-            attr = getattr(self, field.name)
+        for f in fields(self):
+            if f.name == "layer":  # goes in word 29, see scheduler.serialize_and_pad
+                continue
+            attr = getattr(self, f.name)
             if isinstance(attr, int):
                 words.append(attr)
             elif isinstance(attr, (tuple, list)):
@@ -234,6 +245,7 @@ class NormModQuant(Instruction):
     shift_off: int       # s.instruction()[2]: column offset of shift in an adaln_table row
     scale_off: int       # s.instruction()[3]: column offset of scale in an adaln_table row
     global_sf_bits: int  # s.instruction()[4]: float32 bits of global_sf, e.g. struct.unpack("i", struct.pack("f", gsf))[0]
+    norm: int = 0        # s.instruction()[5]: 0 = norm1, 1 = norm2; picks row 2 * layer + norm of norm_weight_vec
 
     @classmethod
     def opcode(cls) -> int:

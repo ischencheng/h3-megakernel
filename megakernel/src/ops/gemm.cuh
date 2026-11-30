@@ -10,7 +10,7 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 
 using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
-// OPCODE picks the epilogue: OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v,
+// OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v,
 // OPCODE_GEMM_OUT = gated residual into x, OPCODE_GEMM_FC1 = SwiGLU + NVFP4 into ffn_packed / ffn_scales
 template <int OPCODE>
 struct GemmT : megakernel::NoOp<config> {
@@ -36,7 +36,7 @@ struct GemmT : megakernel::NoOp<config> {
         const int t = g.adaln_index.raw_ptr[row];
         const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
         const float2 gate = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
-            g.adaln_table.raw_ptr + (long long)t * g.adaln_table.cols() + gate_off + col));
+            g.adaln_table.raw_ptr + ((long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() + t) * g.adaln_table.cols() + gate_off + col));
         const float2 x = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
             g.x.raw_ptr + (long long)row * HIDDEN_DIM + col));
         return make_float2(x.x + gate.x * c.x, x.y + gate.y * c.y);
@@ -116,7 +116,7 @@ struct GemmT : megakernel::NoOp<config> {
             }
         kittens::warp::mul_row(y, y, inv_rms);
         kittens::rt_fl<16, 128>::row_vec wv; // one weight per column
-        kittens::warp::load(wv, section == 0 ? g.q_norm_weight : g.k_norm_weight, {0, 0, 0, 0});
+        kittens::warp::load(wv, section == 0 ? g.q_norm_weight : g.k_norm_weight, {0, 0, s.instruction()[LAYER_WORD], 0}); // this layer's row
         kittens::warp::mul_col(y, y, wv);
 
         // RoPE (rotate half): x1 = cols 0-47, x2 = cols 48-95, cols 96-127 unchanged
@@ -173,6 +173,7 @@ struct GemmT : megakernel::NoOp<config> {
             wait_for_producers(g, s);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
             const auto &[A, SFA, B, SFB] = operands(g);
+            const int layer = s.instruction()[LAYER_WORD]; // B is this layer's weights
             for (int i = 0; i < K_STEPS; ++i) {
                 const int slot = i % INPUT_PAGES;
                 const int page_id = s.pid(slot);
@@ -188,9 +189,9 @@ struct GemmT : megakernel::NoOp<config> {
 
                 /* load inputs to gemm */
                 megakernel::tma::load_async(a, A, {0, 0, row_tile, i}, s.semaphores()[slot]);
-                megakernel::tma::load_async(b, B, {0, 0, col_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(b, B, {0, layer, col_tile, i}, s.semaphores()[slot]);
                 megakernel::tma::load_async(sfa, SFA, {0, 0, row_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
-                megakernel::tma::load_async(sfb, SFB, {0, 0, col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb, SFB, {0, layer, col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
             }
         }
     };
@@ -243,6 +244,7 @@ struct GemmT : megakernel::NoOp<config> {
                 }
 
                 /* sync to indicate data has been read from all threads */
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
                 if (i >= K_STEPS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
