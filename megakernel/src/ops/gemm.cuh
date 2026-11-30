@@ -5,13 +5,37 @@ NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_s
 #pragma once
 #include "../h3.cuh"
 #include <cute/arch/mma_sm120.hpp> // NVFP4 block-scaled mma.sync
+#include <tuple>
 
 using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
 
-// OPCODE picks the epilogue: OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v
+// OPCODE picks the epilogue: OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v,
+// OPCODE_GEMM_OUT = gated residual into x
 template <int OPCODE>
 struct GemmT : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE;
+    static constexpr int K_STEPS = (OPCODE == OPCODE_GEMM_OUT ? H3_ATTN_DIM : HIDDEN_DIM) / CHUNK_COLS; // 64-wide K-steps
+
+    // A, SFA, B, SFB for this GEMM
+    template <typename globals>
+    static __device__ auto operands(const globals &g) {
+        if constexpr (OPCODE == OPCODE_GEMM_OUT) return std::tie(g.o_packed, g.o_scales, g.w_out_packed, g.w_out_scales);
+        else return std::tie(g.packed, g.scales, g.w_packed, g.w_scales);
+    }
+
+    // x + gate[index[row]] * C for one column pair (FastVideo _gated_residual); C rounded to bf16 like mm_fp4's output
+    template <typename globals>
+    static __device__ float2 gated_residual(const globals &g, megakernel::state<config> &s, int row, int col, float2 c) {
+        if (row >= g.x.rows()) return c; // pad rows past S, never stored
+        c = __bfloat1622float2(__float22bfloat162_rn(c));
+        const int t = g.adaln_index.raw_ptr[row];
+        const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
+        const float2 gate = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
+            g.adaln_table.raw_ptr + (long long)t * g.adaln_table.cols() + gate_off + col));
+        const float2 x = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
+            g.x.raw_ptr + (long long)row * HIDDEN_DIM + col));
+        return make_float2(x.x + gate.x * c.x, x.y + gate.y * c.y);
+    }
 
     // per-head RMSNorm, then RoPE on the first 96 channels, in place on a staged 64-row half
     // same math as fused_qknorm_rope (FastVideo minimax_h3_fusions/qknorm_rope.py): fp32 from the bf16 GEMM output
@@ -69,7 +93,7 @@ struct GemmT : megakernel::NoOp<config> {
         static __device__ int
         release_lid(const globals &g,
                     typename config::instruction_t &instruction, int &query) {
-            constexpr int FIRST_OF_LAST = NUM_CHUNKS - INPUT_PAGES; // first of the last 4 K-steps
+            constexpr int FIRST_OF_LAST = K_STEPS - INPUT_PAGES; // first of the last 4 K-steps
             if (query == INPUT_PAGES) return INPUT_PAGES; // staging page is released last
             return (FIRST_OF_LAST + query) % INPUT_PAGES;
         }
@@ -93,7 +117,8 @@ struct GemmT : megakernel::NoOp<config> {
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every block load
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
-            for (int i = 0; i < NUM_CHUNKS; ++i) {
+            const auto &[A, SFA, B, SFB] = operands(g);
+            for (int i = 0; i < K_STEPS; ++i) {
                 const int slot = i % INPUT_PAGES;
                 const int page_id = s.pid(slot);
                 if (i < INPUT_PAGES) s.wait_page_ready(page_id); // acquire page from prev. instruction
@@ -107,10 +132,10 @@ struct GemmT : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], a, b, sfa, sfb); // once everything loaded
 
                 /* load inputs to gemm */
-                megakernel::tma::load_async(a, g.packed, {0, 0, row_tile, i}, s.semaphores()[slot]);
-                megakernel::tma::load_async(b, g.w_packed, {0, 0, col_tile, i}, s.semaphores()[slot]);
-                megakernel::tma::load_async(sfa, g.scales, {0, 0, row_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
-                megakernel::tma::load_async(sfb, g.w_scales, {0, 0, col_tile * NUM_CHUNKS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(a, A, {0, 0, row_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(b, B, {0, 0, col_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfa, SFA, {0, 0, row_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb, SFB, {0, 0, col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
             }
         }
     };
@@ -128,7 +153,7 @@ struct GemmT : megakernel::NoOp<config> {
             // accumulators for the 32x64 piece: acc[m][n] is a 16x8 block
             // [0], [1]: row gid, cols 2*tid, +1; [2], [3]: row gid + 8, same cols
             float acc[2][8][4] = {};
-            for (int i = 0; i < NUM_CHUNKS; i++) {
+            for (int i = 0; i < K_STEPS; i++) {
                 const int slot = i % INPUT_PAGES;
                 const int page_id = s.pid(slot);
                 kittens::wait(s.semaphores()[slot], (i / INPUT_PAGES) & 1); // K-step i landed
@@ -165,7 +190,7 @@ struct GemmT : megakernel::NoOp<config> {
                 /* sync to indicate data has been read from all threads */
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
-                if (i >= NUM_CHUNKS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
+                if (i >= K_STEPS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
 
                 // acc += a * b^T with block scales
                 // m 
@@ -195,8 +220,10 @@ struct GemmT : megakernel::NoOp<config> {
                             #pragma unroll
                             for (int h = 0; h < 2; h++) { // h = 0: row gid, 1: row gid + 8
                                 const int r = wm % 64 + 16 * m + gid + 8 * h, c = wn + 8 * n + 2 * tid;
-                                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c))) =
-                                    __floats2bfloat162_rn(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]);
+                                float2 v = make_float2(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]);
+                                if constexpr (OPCODE == OPCODE_GEMM_OUT)
+                                    v = gated_residual(g, s, 128 * s.instruction()[1] + 64 * half + r, 128 * s.instruction()[2] + c, v);
+                                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c))) = __float22bfloat162_rn(v);
                             }
                 }
                 if constexpr (OPCODE == OPCODE_GEMM_QKV) qk_norm_rope(g, s, out, half);
@@ -221,6 +248,8 @@ struct GemmT : megakernel::NoOp<config> {
                         const int section = col_tile / H3_NUM_ATTENTION_HEADS, head = col_tile % H3_NUM_ATTENTION_HEADS;
                         auto &dst = section == 0 ? g.q : section == 1 ? g.k : g.v;
                         kittens::tma::store_async(dst, out, {0, 0, 2 * row_tile + half, head});
+                    } else if constexpr (OPCODE == OPCODE_GEMM_OUT) { // residual updated in place
+                        kittens::tma::store_async(g.x, out, {0, 0, 2 * row_tile + half, col_tile});
                     } else {
                         kittens::tma::store_async(g.gemm_out, out, {0, 0, 2 * row_tile + half, col_tile}); // 64-row tiles of gemm_out
                     }
@@ -237,3 +266,4 @@ struct GemmT : megakernel::NoOp<config> {
 
 using GemmOp = GemmT<OPCODE_GEMM>;
 using GemmQkvOp = GemmT<OPCODE_GEMM_QKV>;
+using GemmOutOp = GemmT<OPCODE_GEMM_OUT>;

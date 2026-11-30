@@ -20,6 +20,7 @@ using config = megakernel::default_config;
 #define OPCODE_VSA_SELECT 7
 #define OPCODE_ATTN_SPARSE 8
 #define OPCODE_GEMM_QKV 9 // GEMM + QK-norm + RoPE epilogue
+#define OPCODE_GEMM_OUT 10 // GEMM + gated residual epilogue
 
 // constants for h3 architecture
 
@@ -58,13 +59,14 @@ struct globals_t {
     // needs to be passed in construction
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
-    using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [S, 5376], hidden dim for DiT
+    using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
     using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
     using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
+    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
@@ -100,6 +102,10 @@ struct globals_t {
     gemm_out_t gemm_out; // GEMM output
     head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
     rope_t rope_cos, rope_sin;
+    packed_attn_t o_packed; // fp4 attention output, the to_out input [S, 7168]
+    scales_t o_scales;
+    packed_attn_t w_out_packed; // W_out fp4 [5376, 7168]
+    scales_t w_out_scales;
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile

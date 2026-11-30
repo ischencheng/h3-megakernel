@@ -48,6 +48,10 @@ DUMMIES = {
     "k_norm_weight": ((128,), torch.bfloat16),
     "rope_cos": ((128, 96), torch.bfloat16),
     "rope_sin": ((128, 96), torch.bfloat16),
+    "o_packed": ((128, 56 * 128 // 2), torch.uint8),
+    "o_scales": ((56 * 128 // 64, 512), torch.uint8),
+    "w_out_packed": ((128, 56 * 128 // 2), torch.uint8),
+    "w_out_scales": ((56 * 128 // 64, 512), torch.uint8),
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
@@ -93,6 +97,10 @@ class H3Globals(BaseGlobals):
     k_norm_weight: Tensor | None = None
     rope_cos: Tensor | None = None
     rope_sin: Tensor | None = None
+    o_packed: Tensor | None = None
+    o_scales: Tensor | None = None
+    w_out_packed: Tensor | None = None
+    w_out_scales: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
@@ -256,6 +264,20 @@ class GemmQkv(Gemm):
     @classmethod
     def opcode(cls) -> int:
         return OPCODE_GEMM_QKV
+
+
+OPCODE_GEMM_OUT = 10  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmOut(Gemm):
+    """GemmOutOp: C = o @ W_out.T (K = 7168), epilogue x += gate[index[row]] * C in place"""
+
+    gate_off: int  # s.instruction()[4]: column of the gate in an adaln_table row (gate_msa = 2H, gate_mlp = 5H)
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_OUT
 
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh
