@@ -432,3 +432,26 @@ class AttnSparse(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return float(self.num_blocks)
+
+
+OPCODE_ATTN_GATE = 13  # must match megakernel/src/h3.cuh
+
+
+# AttnGateOp in ops/attn_gate.cuh: attn_out + gate * coarse branch of one 128-row block of one head, NVFP4 into o_packed / o_scales
+# needs v_pooled (VsaPool with VSA_V) and vsa_scores (VsaSelect with SCORES)
+@dataclass
+class AttnGate(Instruction):
+    block: int     # s.instruction()[1]
+    head: int      # s.instruction()[2]
+    gsf_bits: int  # s.instruction()[3]: float32 bits of the to_out input global scale
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_GATE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0

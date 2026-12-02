@@ -23,6 +23,7 @@ using config = megakernel::default_config;
 #define OPCODE_GEMM_OUT 10 // GEMM + gated residual epilogue
 #define OPCODE_GEMM_FC1 11 // GEMM + SwiGLU + NVFP4 quantize epilogue
 #define OPCODE_GEMM_FC2 12 // GEMM + gated residual epilogue, as GEMM_OUT
+#define OPCODE_ATTN_GATE 13 // attn_out + gate * coarse branch, NVFP4 quantized for GEMM_OUT
 
 // constants for h3 architecture
 
