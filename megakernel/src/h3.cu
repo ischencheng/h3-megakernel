@@ -57,6 +57,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::q,
         &globals_t::k,
         &globals_t::v,
+        &globals_t::gate,
         &globals_t::q_pooled,
         &globals_t::k_pooled,
         &globals_t::v_pooled,

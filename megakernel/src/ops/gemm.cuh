@@ -96,8 +96,8 @@ struct GemmT : megakernel::NoOp<config> {
     template <typename globals>
     static __device__ void qk_norm_rope(const globals &g, megakernel::state<config> &s,
                                         kittens::st_bf<64, 128> &out, int half) {
-        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v
-        if (section == 2) return; // v passes through
+        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v, 3 gate
+        if (section >= 2) return; // v and gate pass through
         kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // all 8 warps' columns of this half are staged
         if (kittens::warpid() >= 4) return; // warps 0-3 each take 16 full rows (a whole head)
 
@@ -312,7 +312,7 @@ struct GemmT : megakernel::NoOp<config> {
                 if (kittens::laneid() == 0) {
                     if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col_tile = section * 56 + head
                         const int section = col_tile / H3_NUM_ATTENTION_HEADS, head = col_tile % H3_NUM_ATTENTION_HEADS;
-                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : g.v;
+                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : section == 2 ? g.v : g.gate;
                         kittens::tma::store_async(dst, out, {0, 0, 2 * row_tile + half, head});
                     } else if constexpr (RESIDUAL) { // residual updated in place
                         kittens::tma::store_async(g.x, out, {0, 0, 2 * row_tile + half, col_tile});

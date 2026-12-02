@@ -62,6 +62,7 @@ DUMMIES = {
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
+    "gate": ((64, 56 * 128), torch.bfloat16),
     "q_pooled": ((56, 1, 128), torch.float32),
     "k_pooled": ((56, 1, 128), torch.float32),
     "v_pooled": ((56, 1, 128), torch.float32),
@@ -118,6 +119,7 @@ class H3Globals(BaseGlobals):
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
+    gate: Tensor | None = None
     q_pooled: Tensor | None = None
     k_pooled: Tensor | None = None
     v_pooled: Tensor | None = None
@@ -275,7 +277,7 @@ OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmQkv(Gemm):
-    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v; col_tile / 56 picks which"""
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
 
     @classmethod
     def opcode(cls) -> int:

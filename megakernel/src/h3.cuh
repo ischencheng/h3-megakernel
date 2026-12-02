@@ -101,7 +101,7 @@ struct globals_t {
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
     scales_t scales; // output for norm mod quant op
-    packed_t w_packed; // W_qkv fp4 info
+    packed_t w_packed; // W_qkv fp4 info, q, k, v, gate rows stacked
     scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
     head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
@@ -119,6 +119,7 @@ struct globals_t {
     barriers_t barriers; // cross-SM dependencies, wait_for_producers and signal_done helpers defined below
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
+    qkv_t gate; // W_gate * x (combines the coarse attention)
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
     tile_sizes_t tile_sizes;
     fp4_rows_t q_fp4, q_sf, k_fp4, k_sf; // [56, tokens, 64] e2m1 pairs, [56, tokens, 8] e4m3 scales
