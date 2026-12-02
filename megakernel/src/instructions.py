@@ -240,6 +240,7 @@ class NormModQuant(Instruction):
     shift_off: int       # s.instruction()[2]: column offset of shift in an adaln_table row
     scale_off: int       # s.instruction()[3]: column offset of scale in an adaln_table row
     global_sf_bits: int  # s.instruction()[4]: float32 bits of global_sf, e.g. struct.unpack("i", struct.pack("f", gsf))[0]
+    norm: int = 0        # s.instruction()[5]: row of norm_weight_vec, 0 = norm1, 1 = norm2
 
     @classmethod
     def opcode(cls) -> int:

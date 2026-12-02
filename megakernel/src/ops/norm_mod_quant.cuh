@@ -149,7 +149,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
 
                 // multiply by the learned weight (final part of rms norm)
                 kittens::rt_fl<16, 64>::row_vec wv; // one value per column, laid out to match xf
-                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, 0, i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
+                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, s.instruction()[5], i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
                 kittens::warp::mul_col(xf, xf, wv); // each column * its weight
 
 

@@ -63,7 +63,7 @@ struct globals_t {
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
     using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
-    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [norms, 5376] shape
     using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
@@ -97,7 +97,7 @@ struct globals_t {
     test_t output_weights; // DO NOT USE
 
     hidden_t x; // hidden weights of Dit
-    hidden_col_t norm_weight_vec; // weights per dim for RMS norm
+    hidden_col_t norm_weight_vec; // weights per dim for RMS norm, row 0 = norm1, row 1 = norm2
     adaln_table_t adaln_table; // AdaLN modulation table, one row per unique timestep
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
