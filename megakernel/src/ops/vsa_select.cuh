@@ -170,6 +170,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                             d1 = fmaf(b.x, kv.x, d1); d1 = fmaf(b.y, kv.y, d1); d1 = fmaf(b.z, kv.z, d1); d1 = fmaf(b.w, kv.w, d1);
                         }
                     }
+                    fence_reads_before_tma();
                     __syncwarp();
                     kittens::warp::arrive(s.semaphores()[1 + RING + slot]); // empty
                     if (c >= n - RING) s.warp_finish_page(pid, 1); // last chunk in this page
@@ -186,6 +187,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                     }
                 }
             }
+            fence_reads_before_tma();
             s.warp_finish_page(qpid, 1);
             if (!active) {
                 consumers_signal_done(g, s); // idle warps still join the sync

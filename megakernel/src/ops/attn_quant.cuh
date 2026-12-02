@@ -152,6 +152,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                         for (int e = 0; e < 16; ++e) x[j][e] = __bfloat162float(chunk[make_int2(16 * grp + e, d)]);
                     }
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[PAGES + slot]); // empty
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last chunk in this page

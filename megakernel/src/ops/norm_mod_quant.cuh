@@ -94,6 +94,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 auto &chunk = *reinterpret_cast<kittens::st_bf<128, 64> *>(s.pages[page_id].data);
                 kittens::rt_fl<16, 64> xf; // this warp's 16 rows of the chunk, 64 cols out of H which fits into the shared page
                 kittens::group<config::NUM_CONSUMER_WARPS>::load(xf, chunk); // load the rows for this consumer warp
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + logical_slot]); // empty: this warp is done reading the chunk
 
@@ -140,6 +141,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 auto &chunk = *reinterpret_cast<kittens::st_bf<128, 64> *>(s.pages[page_id].data);
                 kittens::rt_fl<16, 64> xf; // this warp's 16 rows of the chunk, 64 cols out of H which fits into the shared page
                 kittens::group<config::NUM_CONSUMER_WARPS>::load(xf, chunk); // load the rows for this consumer warp
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + logical_slot]); // warp done reading chunk
                 if (i >= 2 * NUM_CHUNKS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // last use of this page: give it to the next instruction

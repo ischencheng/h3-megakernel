@@ -147,6 +147,11 @@ struct globals_t {
 };
 
 
+// Call after reading a shared-memory page with normal loads and before giving it back 
+__device__ inline void fence_reads_before_tma() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+
 /* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words

@@ -243,6 +243,7 @@ struct GemmT : megakernel::NoOp<config> {
                 }
 
                 /* sync to indicate data has been read from all threads */
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
                 if (i >= K_STEPS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)

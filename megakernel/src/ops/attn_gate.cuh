@@ -111,6 +111,7 @@ struct AttnGateOp : megakernel::NoOp<config> {
             kittens::warp::load(o, attn.template subtile<16, 128>({w % 4, 0}));
             kittens::warp::load(gt, gate.template subtile<16, 128>({w % 4, 0}));
             kittens::warp::load(coarse, work.coarse[half]);
+            fence_reads_before_tma();
             __syncwarp();
             #pragma unroll
             for (int p = 0; p < INPUT_PAGES; ++p) s.warp_finish_page(s.pid(p), 1); // inputs are in registers
