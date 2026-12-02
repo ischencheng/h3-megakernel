@@ -47,6 +47,7 @@ struct VsaPoolOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
+            wait_for_producers(g, s);
             const int tile = s.instruction()[1], h0 = s.instruction()[2], nh = s.instruction()[3], bits = s.instruction()[4];
             const int n = num_chunks(s.instruction());
             for (int i = n; i < PAGES; ++i) { // pages no chunk uses
@@ -113,6 +114,7 @@ struct VsaPoolOp : megakernel::NoOp<config> {
                     reinterpret_cast<float2 *>(dst.raw_ptr + ((size_t)h * dst.rows() + tile) * H3_HEAD_DIM)[cp] = sum;
                 }
             }
+            consumers_signal_done(g, s);
         }
     };
 };

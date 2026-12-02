@@ -108,6 +108,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
+            wait_for_producers(g, s);
             const int h = s.instruction()[1], first = 2 * s.instruction()[2];
             const int tiles = g.k_pooled.rows(), n = num_chunks(tiles);
             const float *qsrc = g.q_pooled.raw_ptr + ((size_t)h * tiles + first) * H3_HEAD_DIM;
@@ -186,7 +187,10 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                 }
             }
             s.warp_finish_page(qpid, 1);
-            if (!active) return;
+            if (!active) {
+                consumers_signal_done(g, s); // idle warps still join the sync
+                return;
+            }
 
             const uint32_t sel0 = select_row(ins, key0, 2 * m, tiles, lane);
             const uint32_t sel1 = select_row(ins, key1, 2 * m + 1, tiles, lane);
@@ -215,6 +219,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                 quads[p] = 0;
             }
             if (lane == 0) g.q2k_num.raw_ptr[(size_t)h * blocks + m] = count;
+            consumers_signal_done(g, s);
         }
     };
 };

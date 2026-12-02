@@ -58,7 +58,7 @@ DUMMIES = {
     "ffn_scales": ((14336 // 64, 512), torch.uint8),
     "w_fc2_packed": ((128, 14336 // 2), torch.uint8),
     "w_fc2_scales": ((14336 // 64, 512), torch.uint8),
-    "barriers": ((16, 1), torch.int32),  # replaced by scheduler.tensorize_instructions
+    "barriers": ((1,), torch.int32),  # replaced by scheduler.tensorize_instructions
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
@@ -150,7 +150,9 @@ class H3Globals(BaseGlobals):
                 setattr(self, name, torch.zeros(shape, dtype=dtype, device=self.device))
 
     def args(self) -> list[Tensor]:
-        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier"""
+        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier
+        Call it for every launch: it also resets the barrier counts"""
+        self.barriers.zero_()
         tensors = [getattr(self, name) for name in DUMMIES]
         tensors = [t.view(torch.bfloat16) if name.endswith("scales") else t for name, t in zip(DUMMIES, tensors)]
         return [self.instructions, self.timings, *tensors]
@@ -158,7 +160,9 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
-    wait = (0, 0)  # (producer opcode, count), words 30 and 31; set from the DAG by Schedule.set_waits
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 29-31
+    signal = None  # slot this instruction increments when it is done
+    wait = None    # slot it waits on, until every instruction that signals it is done
 
     @classmethod
     def opcode(cls) -> int:

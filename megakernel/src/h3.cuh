@@ -71,7 +71,7 @@ struct globals_t {
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
-    using barriers_t = kittens::gl<int, 1, 1, -1, -1>; // [opcodes, row tiles] finished-instruction counts
+    using barriers_t = kittens::gl<int, 1, 1, 1, -1>; // [slots] finished-instruction counts
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
@@ -148,18 +148,19 @@ struct globals_t {
 
 
 /* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
-// format is g.barriers[opcode][row_tile] and the value stored is the number of finished instructions of that op on the tile
-// so you might need this value to be a certain number before you can perform an op on the tile
+// g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
+// picks the slots and writes them into the last three instruction words
 
-#define WAIT_OP_WORD 30
-#define WAIT_COUNT_WORD 31
+#define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
+#define WAIT_SLOT_WORD 30
+#define WAIT_COUNT_WORD 31 // 0 = no wait
 
 // called in loader and uses one thread. Needs to spin before producers are done
 template <typename globals>
 __device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
-    const int op = s.instruction()[WAIT_OP_WORD], count = s.instruction()[WAIT_COUNT_WORD];
-    if (op == 0) return;
-    const int *bar = &g.barriers[{0, 0, op, s.instruction()[1]}];
+    const int count = s.instruction()[WAIT_COUNT_WORD];
+    if (count == 0) return;
+    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
     int done;
     while (true) {
         asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
@@ -169,10 +170,19 @@ __device__ inline void wait_for_producers(const globals &g, megakernel::state<co
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
 }
 
-// call in storer, increment the count for this tile
+// call in storer with one thread, increment the count of this instruction's slot
 template <typename globals>
 __device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
-    int *bar = &g.barriers[{0, 0, s.instruction()[0], s.instruction()[1]}];
+    const int slot = s.instruction()[SIGNAL_SLOT_WORD];
+    if (slot == 0) return;
+    int *bar = g.barriers.raw_ptr + slot;
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
     asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(bar) : "memory");
+}
+
+// for ops whose consumers write global memory themselves: every consumer warp calls it after its last write
+template <typename globals>
+__device__ inline void consumers_signal_done(const globals &g, megakernel::state<config> &s) {
+    kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
+    if (threadIdx.x == 0) signal_done(g, s);
 }

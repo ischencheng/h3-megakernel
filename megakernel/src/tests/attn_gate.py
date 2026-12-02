@@ -38,11 +38,12 @@ def run(mk, tiles):
     packed = torch.zeros(rows, HEADS * D // 2, device="cuda", dtype=torch.uint8)
     scales = torch.zeros(blocks * (HEADS * D // 64), 512, device="cuda", dtype=torch.uint8)
     globs = H3Globals(device=gate.device, attn_out=attn_out, gate=gate, vsa_scores=scores, v_pooled=v_pooled,
-                      o_packed=packed, o_scales=scales,
-                      barriers=torch.zeros(16, blocks, device="cuda", dtype=torch.int32))
+                      o_packed=packed, o_scales=scales)
 
     gsf_bits = struct.unpack("i", struct.pack("f", gsf))[0]
     nodes = [DAG_Node(AttnGate(b, h, gsf_bits), []) for h in range(HEADS) for b in range(blocks)]
+    for node in nodes:
+        node.instruction.signal = ("gate", node.instruction.block)
     schedule = Schedule(globs, nodes, DAG_Node(NoOp(), nodes))
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule))
 
@@ -53,7 +54,7 @@ def run(mk, tiles):
     # not exactly 1.0: the softmax and the matmul add in a different order than torch
     packed_match = (packed == ref_packed.view(torch.uint8)).float().mean().item()
     scales_match = (scales.flatten() == ref_scales.view(torch.uint8).flatten()).float().mean().item()
-    done = bool((globs.barriers[AttnGate.opcode()] == HEADS).all())  # every head signaled every block once
+    done = bool((globs.barriers[1:] == HEADS).all())  # every head signaled every block once
     ok = packed_match > 0.99 and scales_match > 0.99 and done
     print(f"tiles={tiles:4d}  rows={rows:6d}  ops={len(nodes):6d}  packed_match={packed_match:.6f}  "
           f"scales_match={scales_match:.6f}  signals={'ok' if done else 'WRONG'}  {'PASS' if ok else 'FAIL'}")
