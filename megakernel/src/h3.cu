@@ -9,6 +9,7 @@
 #include "ops/attn_quant.cuh"
 #include "ops/vsa_select.cuh"
 #include "ops/attn_sparse.cuh"
+#include "ops/attn_gate.cuh"
 #include "pyutils/pyutils.cuh"
 #include <cute/arch/mma_sm120.hpp> // CUTLASS's NVFP4 mma
 
@@ -24,7 +25,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // name: python func name
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
-                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp>>(
+                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -53,9 +54,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::ffn_scales,
         &globals_t::w_fc2_packed,
         &globals_t::w_fc2_scales,
+        &globals_t::barriers,
         &globals_t::q,
         &globals_t::k,
         &globals_t::v,
+        &globals_t::gate,
         &globals_t::q_pooled,
         &globals_t::k_pooled,
         &globals_t::v_pooled,

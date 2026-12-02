@@ -58,9 +58,11 @@ DUMMIES = {
     "ffn_scales": ((14336 // 64, 512), torch.uint8),
     "w_fc2_packed": ((128, 14336 // 2), torch.uint8),
     "w_fc2_scales": ((14336 // 64, 512), torch.uint8),
+    "barriers": ((1,), torch.int32),  # replaced by scheduler.tensorize_instructions
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
+    "gate": ((64, 56 * 128), torch.bfloat16),
     "q_pooled": ((56, 1, 128), torch.float32),
     "k_pooled": ((56, 1, 128), torch.float32),
     "v_pooled": ((56, 1, 128), torch.float32),
@@ -113,9 +115,11 @@ class H3Globals(BaseGlobals):
     ffn_scales: Tensor | None = None
     w_fc2_packed: Tensor | None = None
     w_fc2_scales: Tensor | None = None
+    barriers: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
+    gate: Tensor | None = None
     q_pooled: Tensor | None = None
     k_pooled: Tensor | None = None
     v_pooled: Tensor | None = None
@@ -146,7 +150,9 @@ class H3Globals(BaseGlobals):
                 setattr(self, name, torch.zeros(shape, dtype=dtype, device=self.device))
 
     def args(self) -> list[Tensor]:
-        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier"""
+        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier
+        Call it for every launch: it also resets the barrier counts"""
+        self.barriers.zero_()
         tensors = [getattr(self, name) for name in DUMMIES]
         tensors = [t.view(torch.bfloat16) if name.endswith("scales") else t for name, t in zip(DUMMIES, tensors)]
         return [self.instructions, self.timings, *tensors]
@@ -154,6 +160,10 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 29-31
+    signal = None  # slot this instruction increments when it is done
+    wait = None    # slot it waits on, until every instruction that signals it is done
+
     @classmethod
     def opcode(cls) -> int:
         raise NotImplementedError
@@ -230,6 +240,7 @@ class NormModQuant(Instruction):
     shift_off: int       # s.instruction()[2]: column offset of shift in an adaln_table row
     scale_off: int       # s.instruction()[3]: column offset of scale in an adaln_table row
     global_sf_bits: int  # s.instruction()[4]: float32 bits of global_sf, e.g. struct.unpack("i", struct.pack("f", gsf))[0]
+    norm: int = 0        # s.instruction()[5]: row of norm_weight_vec, 0 = norm1, 1 = norm2
 
     @classmethod
     def opcode(cls) -> int:
@@ -271,7 +282,7 @@ OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmQkv(Gemm):
-    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v; col_tile / 56 picks which"""
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
 
     @classmethod
     def opcode(cls) -> int:
@@ -426,3 +437,26 @@ class AttnSparse(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return float(self.num_blocks)
+
+
+OPCODE_ATTN_GATE = 13  # must match megakernel/src/h3.cuh
+
+
+# AttnGateOp in ops/attn_gate.cuh: attn_out + gate * coarse branch of one 128-row block of one head, NVFP4 into o_packed / o_scales
+# needs v_pooled (VsaPool with VSA_V) and vsa_scores (VsaSelect with SCORES)
+@dataclass
+class AttnGate(Instruction):
+    block: int     # s.instruction()[1]
+    head: int      # s.instruction()[2]
+    gsf_bits: int  # s.instruction()[3]: float32 bits of the to_out input global scale
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_GATE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0

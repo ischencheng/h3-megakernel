@@ -61,6 +61,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every TMA load
+            wait_for_producers(g, s);
             const int row_tile = s.instruction()[1]; // same 128 rows for every chunk; only the column tile changes
             for (int i = 0; i < 2 * NUM_CHUNKS; i++) { 
                 const int slot = i % INPUT_PAGES;
@@ -93,6 +94,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 auto &chunk = *reinterpret_cast<kittens::st_bf<128, 64> *>(s.pages[page_id].data);
                 kittens::rt_fl<16, 64> xf; // this warp's 16 rows of the chunk, 64 cols out of H which fits into the shared page
                 kittens::group<config::NUM_CONSUMER_WARPS>::load(xf, chunk); // load the rows for this consumer warp
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + logical_slot]); // empty: this warp is done reading the chunk
 
@@ -139,6 +141,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 auto &chunk = *reinterpret_cast<kittens::st_bf<128, 64> *>(s.pages[page_id].data);
                 kittens::rt_fl<16, 64> xf; // this warp's 16 rows of the chunk, 64 cols out of H which fits into the shared page
                 kittens::group<config::NUM_CONSUMER_WARPS>::load(xf, chunk); // load the rows for this consumer warp
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + logical_slot]); // warp done reading chunk
                 if (i >= 2 * NUM_CHUNKS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // last use of this page: give it to the next instruction
@@ -148,7 +151,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
 
                 // multiply by the learned weight (final part of rms norm)
                 kittens::rt_fl<16, 64>::row_vec wv; // one value per column, laid out to match xf
-                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, 0, i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
+                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, s.instruction()[5], i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
                 kittens::warp::mul_col(xf, xf, wv); // each column * its weight
 
 
@@ -255,7 +258,10 @@ struct NormModQuantOp : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES + OUT_STAGES + stage]); // out_empty: slot can be rewritten
             }
-            if (kittens::laneid() == 0) kittens::tma::store_async_wait(); // stores landed in global
+            if (kittens::laneid() == 0) {
+                kittens::tma::store_async_wait(); // stores landed in global
+                signal_done(g, s);
+            }
             s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release staging page to the next instruction
         }
     };

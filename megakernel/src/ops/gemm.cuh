@@ -96,8 +96,8 @@ struct GemmT : megakernel::NoOp<config> {
     template <typename globals>
     static __device__ void qk_norm_rope(const globals &g, megakernel::state<config> &s,
                                         kittens::st_bf<64, 128> &out, int half) {
-        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v
-        if (section == 2) return; // v passes through
+        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v, 3 gate
+        if (section >= 2) return; // v and gate pass through
         kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // all 8 warps' columns of this half are staged
         if (kittens::warpid() >= 4) return; // warps 0-3 each take 16 full rows (a whole head)
 
@@ -170,6 +170,7 @@ struct GemmT : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every block load
+            wait_for_producers(g, s);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
             const auto &[A, SFA, B, SFB] = operands(g);
             for (int i = 0; i < K_STEPS; ++i) {
@@ -242,6 +243,7 @@ struct GemmT : megakernel::NoOp<config> {
                 }
 
                 /* sync to indicate data has been read from all threads */
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[INPUT_PAGES + slot]); // indicate page can be reused
                 if (i >= K_STEPS - INPUT_PAGES) s.warp_finish_page(page_id, 1); // release page for instruction (final set of instructions)
@@ -311,7 +313,7 @@ struct GemmT : megakernel::NoOp<config> {
                 if (kittens::laneid() == 0) {
                     if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col_tile = section * 56 + head
                         const int section = col_tile / H3_NUM_ATTENTION_HEADS, head = col_tile % H3_NUM_ATTENTION_HEADS;
-                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : g.v;
+                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : section == 2 ? g.v : g.gate;
                         kittens::tma::store_async(dst, out, {0, 0, 2 * row_tile + half, head});
                     } else if constexpr (RESIDUAL) { // residual updated in place
                         kittens::tma::store_async(g.x, out, {0, 0, 2 * row_tile + half, col_tile});
@@ -331,7 +333,10 @@ struct GemmT : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[2 * INPUT_PAGES + 1]); // empty sempahore
             }
-            if (kittens::laneid() == 0) kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
+            if (kittens::laneid() == 0) {
+                kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
+                signal_done(g, s);
+            }
             s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release output page to the next instruction
         }
     };

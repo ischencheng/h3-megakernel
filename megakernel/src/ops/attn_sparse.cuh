@@ -101,7 +101,9 @@ struct AttnSparseOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ int release_lid(const globals &g, typename config::instruction_t &instruction, int &query) {
             if (query == INPUT_PAGES) return INPUT_PAGES;
-            const int num_blocks = max(g.q2k_num[{0, 0, instruction[1], instruction[2]}], 1);  // always 0,1,2,3 (audio), then whatever top k chose
+            // VSA_SELECT may still be writing this count: any value gives a valid page order, but all lanes must use the same one
+            const int count = __shfl_sync((1u << INPUT_PAGES) - 1, g.q2k_num[{0, 0, instruction[1], instruction[2]}], 0);
+            const int num_blocks = max(count, 1);  // always 0,1,2,3 (audio), then whatever top k chose
             const int last_stage = (num_blocks - 1) % KV_STAGES;
             return (2 * (last_stage + 1) + query) % INPUT_PAGES;
         }
@@ -135,6 +137,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;  // a single thread does all of this!
+            wait_for_producers(g, s);
             const int head = s.instruction()[1], q_block = s.instruction()[2];  // this SM operates on the 128 rows starting at head, q_block
             const int num_blocks = g.q2k_num[{0, 0, head, q_block}];  // always 0,1,2,3 (audio), then whatever top k chose
             const int kv_blocks = g.attn_q.rows() / 128;  // always 334, padded S (42752) / 128
@@ -200,6 +203,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
             const int frag_row = lane / 4, frag_col = lane % 4;
             const int head = s.instruction()[1], q_block = s.instruction()[2];
             const float scale_log2 = __int_as_float(s.instruction()[3]);
+            kittens::wait(s.semaphores()[Q_FULL], 0);  // the loader waited for VSA_SELECT before loading Q, so q2k_num is final
             const int num_blocks = g.q2k_num[{0, 0, head, q_block}];  // how many k blocks are we multiplying against? its not all of them (dense) - depends on the sparsity
             const int row_half = warp / 4;
 
@@ -213,7 +217,6 @@ struct AttnSparseOp : megakernel::NoOp<config> {
             }
 
             // load in this warp's 16 rows of fp4 Q (16 * 8 consumers = 128, the whole SM's tile) and its scales
-            kittens::wait(s.semaphores()[Q_FULL], 0);
             uint8_t *q_page = reinterpret_cast<uint8_t *>(s.pages[s.pid(INPUT_PAGES)].data);  // get the start addr of the whole 128x64 fp4 Q tile, interpret it as uint8
             auto &qt = *reinterpret_cast<tile_t *>(q_page);
             uint32_t q_frag[2][4], q_scale[2];  // q_frag is the portion of the Q tile this thread is responsible for: 2*4*8 fp4 values. q_scale is the 2*4 fp8 scales.
@@ -248,6 +251,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 kittens::wait(s.semaphores()[K_FULL + stage], phase);
                 if (my_quarters == 0) {
                     kittens::wait(s.semaphores()[V_FULL + stage], phase);
+                    fence_reads_before_tma();
                     __syncwarp();
                     kittens::warp::arrive(s.semaphores()[KV_EMPTY + stage]);
                     if (last_use) {
@@ -263,6 +267,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 #pragma unroll
                 for (int chunk = 0; chunk < 2; ++chunk)
                     mma_row(score, q_frag[chunk], q_scale[chunk], k_smem, frag[chunk], sf_lane, chunk);
+                fence_reads_before_tma();
                 __syncwarp();
                 if (last_use) s.warp_finish_page(k_pid, 1);
 
@@ -352,6 +357,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                     const uint32_t p_scale = p_scale_frag(group_scale[frag_col & 1][2 * chunk], group_scale[frag_col & 1][2 * chunk + 1], frag_col);
                     mma_row(output, p_frag, p_scale, v_smem, frag[chunk], sf_lane, chunk);
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[KV_EMPTY + stage]);
                 if (last_use) s.warp_finish_page(v_pid, 1);
@@ -411,7 +417,10 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[OUT_EMPTY]);  // signal that its empty
             }
-            if (kittens::laneid() == 0) kittens::tma::store_async_wait();
+            if (kittens::laneid() == 0) {
+                kittens::tma::store_async_wait();
+                signal_done(g, s);
+            }
             s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS);
         }
     };

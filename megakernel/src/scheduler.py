@@ -15,6 +15,7 @@ from instructions import (
     NoOp,
 )
 
+SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
 TIMING_SLOTS = 128 # timing output for measuring performance
 
@@ -279,11 +280,24 @@ def assign_to_sms(
             raise ValueError(f"Unknown mode: {mode}")
 
 
-def serialize_and_pad(instruction: Instruction):
+def assign_slots(instructions: list[Instruction]):
+    """Barrier slot id and number of signaling instructions per slot name; id 0 means no slot"""
+    slots, counts = {}, {}
+    for ins in instructions:
+        if ins.signal is not None:
+            slots.setdefault(ins.signal, len(slots) + 1)
+            counts[ins.signal] = counts.get(ins.signal, 0) + 1
+    for ins in instructions:
+        assert ins.wait is None or ins.wait in slots, f"{ins} waits on {ins.wait}, which nothing signals"
+    return slots, counts
+
+
+def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
-    num_padding = INTS_PER_INSTRUCTION - len(serialized)
+    num_padding = SIGNAL_SLOT_WORD - len(serialized)
     assert num_padding >= 0
-    return serialized + [0] * num_padding
+    barrier_words = [slots.get(instruction.signal, 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
+    return serialized + [0] * num_padding + barrier_words
 
 
 def tensorize_instructions(
@@ -292,13 +306,15 @@ def tensorize_instructions(
 ):
     num_sms = globs.sm_count()
 
+    slots, counts = assign_slots([ins for queue in instruction_queues for ins in queue])
+
     max_queue_len = max(len(queue) for queue in instruction_queues)
     for queue in instruction_queues:
         queue.extend([NoOp()] * (max_queue_len - len(queue)))
 
     flattened = []
     for queue in instruction_queues:
-        flattened.extend(serialize_and_pad(instruction) for instruction in queue) # turns it into fixed width 32 ints
+        flattened.extend(serialize_and_pad(instruction, slots, counts) for instruction in queue) # turns it into fixed width 32 ints
 
     device = globs.device
 
@@ -314,3 +330,4 @@ def tensorize_instructions(
 
     globs.instructions = serialized
     globs.timings = timings
+    globs.barriers = torch.zeros(len(slots) + 1, dtype=torch.int32, device=device)

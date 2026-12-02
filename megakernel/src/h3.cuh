@@ -23,6 +23,7 @@ using config = megakernel::default_config;
 #define OPCODE_GEMM_OUT 10 // GEMM + gated residual epilogue
 #define OPCODE_GEMM_FC1 11 // GEMM + SwiGLU + NVFP4 quantize epilogue
 #define OPCODE_GEMM_FC2 12 // GEMM + gated residual epilogue, as GEMM_OUT
+#define OPCODE_ATTN_GATE 13 // attn_out + gate * coarse branch, NVFP4 quantized for GEMM_OUT
 
 // constants for h3 architecture
 
@@ -62,7 +63,7 @@ struct globals_t {
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
     using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
-    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [norms, 5376] shape
     using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
@@ -70,6 +71,7 @@ struct globals_t {
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
+    using barriers_t = kittens::gl<int, 1, 1, 1, -1>; // [slots] finished-instruction counts
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
@@ -95,12 +97,12 @@ struct globals_t {
     test_t output_weights; // DO NOT USE
 
     hidden_t x; // hidden weights of Dit
-    hidden_col_t norm_weight_vec; // weights per dim for RMS norm
+    hidden_col_t norm_weight_vec; // weights per dim for RMS norm, row 0 = norm1, row 1 = norm2
     adaln_table_t adaln_table; // AdaLN modulation table, one row per unique timestep
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
     scales_t scales; // output for norm mod quant op
-    packed_t w_packed; // W_qkv fp4 info
+    packed_t w_packed; // W_qkv fp4 info, q, k, v, gate rows stacked
     scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
     head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
@@ -115,8 +117,10 @@ struct globals_t {
     scales_t ffn_scales;
     packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
     scales_t w_fc2_scales;
+    barriers_t barriers; // cross-SM dependencies, wait_for_producers and signal_done helpers defined below
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
+    qkv_t gate; // W_gate * x (combines the coarse attention)
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
     tile_sizes_t tile_sizes;
     fp4_rows_t q_fp4, q_sf, k_fp4, k_sf; // [56, tokens, 64] e2m1 pairs, [56, tokens, 8] e4m3 scales
@@ -141,3 +145,51 @@ struct globals_t {
     dim3 block() { return dim3(config::NUM_THREADS); }
     int dynamic_shared_memory() { return config::DYNAMIC_SHARED_MEMORY; }
 };
+
+
+// Call after reading a shared-memory page with normal loads and before giving it back 
+__device__ inline void fence_reads_before_tma() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+
+/* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
+// g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
+// picks the slots and writes them into the last three instruction words
+
+#define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
+#define WAIT_SLOT_WORD 30
+#define WAIT_COUNT_WORD 31 // 0 = no wait
+
+// called in loader and uses one thread. Needs to spin before producers are done
+template <typename globals>
+__device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int count = s.instruction()[WAIT_COUNT_WORD];
+    if (count == 0) return;
+    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
+    int done;
+    s.record(megakernel::TEVENT_AT_GMEM_WAIT);
+    while (true) {
+        asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
+        if (done >= count) break;
+        __nanosleep(64);
+    }
+    s.record(megakernel::TEVENT_DONE_GMEM_WAIT);
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
+}
+
+// call in storer with one thread, increment the count of this instruction's slot
+template <typename globals>
+__device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
+    const int slot = s.instruction()[SIGNAL_SLOT_WORD];
+    if (slot == 0) return;
+    int *bar = g.barriers.raw_ptr + slot;
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
+    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(bar) : "memory");
+}
+
+// for ops whose consumers write global memory themselves: every consumer warp calls it after its last write
+template <typename globals>
+__device__ inline void consumers_signal_done(const globals &g, megakernel::state<config> &s) {
+    kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
+    if (threadIdx.x == 0) signal_done(g, s);
+}
