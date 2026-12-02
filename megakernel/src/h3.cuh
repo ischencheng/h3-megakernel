@@ -162,11 +162,13 @@ __device__ inline void wait_for_producers(const globals &g, megakernel::state<co
     if (count == 0) return;
     const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
     int done;
+    s.record(megakernel::TEVENT_AT_GMEM_WAIT);
     while (true) {
         asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
         if (done >= count) break;
         __nanosleep(64);
     }
+    s.record(megakernel::TEVENT_DONE_GMEM_WAIT);
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
 }
 
