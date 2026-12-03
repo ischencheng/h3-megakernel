@@ -16,6 +16,7 @@ from instructions import (
 )
 
 SIGNAL_SLOT2_WORD = 27  # a second signal slot, 0 for none; must match h3.cuh
+LAYER_WORD = 28  # 0 here, set by dit_block.build_layers
 SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
 TIMING_SLOTS = 128 # timing output for measuring performance

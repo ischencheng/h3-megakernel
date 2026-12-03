@@ -4,6 +4,7 @@ our stage read. An op that did not wait for its producers read zeros or partial 
 """
 
 import sys
+from dataclasses import replace
 
 import attn_qat_infer.api as api
 import torch
@@ -15,12 +16,14 @@ from fastvideo.models.dits.minimax_h3_fusions.swiglu import minimax_h3_swiglu
 from flashinfer import fp4_quantize, mm_fp4
 
 from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep it before the imports below
-from dit_block import D, H, HEADS, DitBlock, random_model
+from dit_block import D, H, HEADS, DitBlock, build_layers, random_model
+from instructions import GemmQkv
 from scheduler import assign_to_sms, tensorize_instructions
 
 EPS = 1e-5
-STAGES = ["norm1", "qkv", "pool", "quant", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
-OPCODES = dict(zip(STAGES, [3, 9, 5, 6, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
+# the QKV epilogue pools and quantizes, so "qkv" also checks the pool and quant outputs
+STAGES = ["norm1", "qkv", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
+OPCODES = dict(zip(STAGES, [3, 9, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
 
 
 class FastVideoOps:
@@ -110,7 +113,10 @@ def check(stage, g, fv, x_mid):
         packed, scales = fv.quantize(fv.norm(g.x, which), "fc_in" if which else "to_q")
         return {"packed": same(g.packed, packed), "scales": same(g.scales, scales)}
     if stage == "qkv":
-        return {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), fv.qkv(g.packed, g.scales))}
+        out = {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), fv.qkv(g.packed, g.scales))}
+        out.update(check("pool", g, fv, x_mid))
+        out.update(check("quant", g, fv, x_mid))
+        return out
     if stage == "pool":
         return {n: near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}
     if stage == "quant":
@@ -177,6 +183,8 @@ def run(mk, name, sizes):
     fv = FastVideoOps(model)
     print(f"\n{name}: rows={fv.rows}  tiles={fv.tiles}  prefix={model.prefix}", flush=True)
     ok, x_mid = True, None
+    fused = DitBlock.FUSED
+    DitBlock.FUSED = GemmQkv.FUSE_POOL_QUANT  # keep the bf16 q, k, v to check them
     for stage in STAGES:
         schedule = g = None  # free the last stage's buffers
         schedule = DitBlock.build(model, stop_after_op=stage)  # fresh zero buffers, so stale data cannot hide a missing wait
@@ -197,6 +205,18 @@ def run(mk, name, sizes):
     ref = fv.block()
     print(f"  end to end: rel_l2 of the block's update = {rel_l2(g.x.float() - model.x.float(), ref.float() - model.x.float()):.2e}")
 
+    DitBlock.FUSED = fused  # time the schedule the model runs
+    x_checked = g.x.clone()
+    schedule = g = None
+    schedule = DitBlock.build(model)
+    g = schedule.globs
+    tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
+    launch = lambda: mk.h3(*g.args())
+    launch()
+    torch.cuda.synchronize()
+    print(f"  production schedule (no bf16 q, k, v): x equal to the checked run: {torch.equal(g.x, x_checked)}")
+    ok &= torch.equal(g.x, x_checked)
+
     def ours():
         g.x.copy_(model.x)  # x is updated in place, so start every launch from the same input
         launch()
@@ -206,10 +226,43 @@ def run(mk, name, sizes):
     return ok, timing
 
 
+def run_layers(mk, layers=3):
+    """Several blocks in one launch must give exactly what one launch per block gives"""
+    models = [random_model(seed=i) for i in range(layers)]
+    x = models[0].x.clone()
+    separate = []
+    for m in models:
+        schedule = DitBlock.build(replace(models[0], linears=m.linears, norm1=m.norm1, norm2=m.norm2, norm_q=m.norm_q,
+                                          norm_k=m.norm_k, adaln_table=m.adaln_table))
+        schedule.globs.x = x  # every block updates the same x
+        tensorize_instructions(schedule.globs, assign_to_sms("rr", schedule=schedule))
+        separate.append(schedule.globs)
+    g = build_layers(models)
+    print(f"\n{layers} layers in one launch, {g.instructions.shape[1]} instructions per SM", flush=True)
+
+    def one_by_one():
+        x.copy_(models[0].x)
+        for s in separate:
+            mk.h3(*s.args())
+
+    def one_launch():
+        g.x.copy_(models[0].x)
+        mk.h3(*g.args())
+    one_by_one()
+    one_launch()
+    torch.cuda.synchronize()
+    ok = torch.equal(g.x, x) and bool(torch.isfinite(x).all())
+    print(f"  x differs in {int((g.x != x).sum())} of {x.numel()} values  {'PASS' if ok else 'FAIL'}")
+    print(f"  one launch {gpu_ms(one_launch):.3f} ms, {layers} launches {gpu_ms(one_by_one):.3f} ms", flush=True)
+    return ok
+
+
 def main():
     cases = {"small": dict(text=100, audio=50, video=(4, 8, 8)),  # 7 tiles: partial tiles and an odd count
              "1344x768": {}}
     mk = build()
+    if sys.argv[1:2] == ["layers"]:  # "layers" or "layers 5"
+        raise SystemExit(0 if run_layers(mk, *map(int, sys.argv[2:])) else 1)
     results = [run(mk, name, cases[name]) for name in (sys.argv[1:] or cases)]
 
     print("\ntime per block (ms), FastVideo = the same ops one by one on the same padded rows (it runs the MLP without padding)")

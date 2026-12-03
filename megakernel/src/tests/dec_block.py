@@ -126,6 +126,10 @@ def main():
     print(f"blocks={BLOCKS}  rows={ROWS}  instructions={len(schedule.dag_nodes)}  launches_one_step_each={len(steps)}  "
           f"one_launch_equals_step_launches={same}  rel_l2_vs_kernels.cu_and_sdpa={rel_l2:.2e}  {'PASS' if ok else 'FAIL'}")
 
+    from timeline import print_timeline
+    op = lambda code, word=None, val=None: (lambda ins: (ins[..., 0] == code) & ((ins[..., word] == val) if word else True))
+    print_timeline(globs, chained, [("rowquant", op(14)), ("gemm qkv", op(15, 1, 0)), ("attn", op(16)),
+                                    ("gemm out", op(15, 1, 1)), ("gemm w1", op(15, 1, 2)), ("gemm w2", op(15, 1, 3))])
     print(f"\ntime per call (ms), {BLOCKS} blocks of one 1344x768 decoder call")
     print(f"{'one launch':>26}  {gpu_ms(chained, 1, 5):.2f}")
     print(f"{'one launch per step':>26}  {gpu_ms(stepped, 1, 5):.2f}")

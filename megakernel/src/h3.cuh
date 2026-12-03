@@ -75,16 +75,16 @@ struct globals_t {
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
     using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
-    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [norms, 5376] shape
-    using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [2 * layers, 5376], row 2 * layer + norm
+    using adaln_table_t = kittens::gl<kittens::bf16, 1, -1, -1, -1>; // [layers, unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
-    using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
-    using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
+    using packed_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [S, 2688], weights [layers, N, 2688]
+    using scales_t = kittens::gl<kittens::bf16, 1, -1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
-    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
-    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
+    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [rows, 3584] fp4, K = 7168
+    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [rows, 7168] fp4, K = 14336
     using barriers_t = kittens::gl<int, 1, 1, 1, -1>; // [slots] finished-instruction counts
-    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
+    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HEAD_DIM>; // [layers, 128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
     using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
@@ -152,6 +152,7 @@ struct globals_t {
     counts_t q2k_num;
     fp4_rows_t q2k_quad; // which 64x64 quarters of each listed block, bits 1 2 4 8
     scores_t vsa_scores; // pooled q . k / sqrt(128), for the gate branch
+    pooled_t vsa_coarse; // softmax(vsa_scores) @ v_pooled, the gate branch's coarse attention, from VSA_SELECT
     
     attn_qk_t attn_q; // sparse attention inputs, SageAttention3 FP4 layouts (attn_qat_infer/api.py)
     scales_t attn_q_scales; // e4m3 per 16, 512 B per 64 rows
@@ -195,6 +196,7 @@ __device__ inline void fence_reads_before_tma() {
 // picks the slots and writes them into the last three instruction words
 
 #define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
+#define LAYER_WORD 28 // which DiT block's weights and AdaLN table to use
 #define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
 #define WAIT_SLOT_WORD 30
 #define WAIT_COUNT_WORD 31 // 0 = no wait

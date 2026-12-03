@@ -27,6 +27,23 @@ struct VsaSelectOp : megakernel::NoOp<config> {
         return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
     }
 
+    __device__ static inline float from_key(uint32_t k) {
+        return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+    }
+
+    // SCORES: the key chunks, then as many v_pooled chunks for the gate's coarse branch
+    __device__ static inline int total_chunks(const int *ins, int tiles) {
+        return (ins[3] & SCORES) ? 2 * num_chunks(tiles) : num_chunks(tiles);
+    }
+
+    // softmax over every key tile, the same ops as AttnGateOp used to run on vsa_scores
+    using probs_t = kittens::rv<float, KEYS * MAX_CHUNKS, kittens::naive_l>; // x[c][0] is key tile 32 c + lane
+    __device__ static inline void softmax(probs_t &x) {
+        kittens::warp::sub(x, x, kittens::warp::max(x));
+        kittens::warp::exp(x, x);
+        kittens::warp::mul(x, x, 1.f / kittens::warp::sum(x));
+    }
+
     // bit c set: column 32 c + lane is in the top k of the columns in `in`, ties go to lower columns
     __device__ static inline uint32_t top_k(const uint32_t (&key)[MAX_CHUNKS], uint32_t in, int k, int lane) {
         uint32_t kth = 0; // key of the k-th largest, one bit at a time
@@ -88,7 +105,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
         release_lid(const globals &g,
                     typename config::instruction_t &instruction, int &query) {
             if (query == RING) return 0; // query rows are read until the end
-            return 1 + (num_chunks(g.k_pooled.rows()) + query) % RING;
+            return 1 + (total_chunks(instruction, g.k_pooled.rows()) + query) % RING;
         }
         template <typename globals>
         static __device__ int init_semaphores(const globals &g,
@@ -113,6 +130,8 @@ struct VsaSelectOp : megakernel::NoOp<config> {
             const int tiles = g.k_pooled.rows(), n = num_chunks(tiles);
             const float *qsrc = g.q_pooled.raw_ptr + ((size_t)h * tiles + first) * H3_HEAD_DIM;
             const float *ksrc = g.k_pooled.raw_ptr + (size_t)h * tiles * H3_HEAD_DIM;
+            const float *vsrc = g.v_pooled.raw_ptr + (size_t)h * tiles * H3_HEAD_DIM;
+            const int total = total_chunks(s.instruction(), tiles);
 
             const int qpid = s.pid(0);
             const uint32_t qbytes = min(16, tiles - first) * ROW_BYTES;
@@ -120,18 +139,18 @@ struct VsaSelectOp : megakernel::NoOp<config> {
             kittens::tma::expect_bytes(s.semaphores()[0], qbytes);
             bulk_load(s.pages[qpid].data, qsrc, qbytes, s.semaphores()[0]);
 
-            for (int c = n; c < RING; ++c) { // pages no chunk uses
+            for (int c = total; c < RING; ++c) { // pages no chunk uses
                 const int pid = s.pid(1 + c);
                 s.wait_page_ready(pid);
                 s.finish_page(pid, config::NUM_CONSUMER_WARPS);
             }
-            for (int c = 0; c < n; ++c) {
-                const int slot = c % RING, pid = s.pid(1 + slot);
+            for (int c = 0; c < total; ++c) {
+                const int slot = c % RING, pid = s.pid(1 + slot), part = c < n ? c : c - n;
                 if (c < RING) s.wait_page_ready(pid);
                 else kittens::wait(s.semaphores()[1 + RING + slot], (c / RING - 1) & 1);
-                const uint32_t bytes = min(KEYS, tiles - KEYS * c) * ROW_BYTES;
+                const uint32_t bytes = min(KEYS, tiles - KEYS * part) * ROW_BYTES;
                 kittens::tma::expect_bytes(s.semaphores()[1 + slot], bytes);
-                bulk_load(s.pages[pid].data, ksrc + (size_t)KEYS * c * H3_HEAD_DIM, bytes, s.semaphores()[1 + slot]);
+                bulk_load(s.pages[pid].data, (c < n ? ksrc : vsrc) + (size_t)KEYS * part * H3_HEAD_DIM, bytes, s.semaphores()[1 + slot]);
             }
         }
     };
@@ -143,7 +162,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
             const int *ins = s.instruction();
             const int w = kittens::warpid(), lane = kittens::laneid();
             const int h = ins[1], m = ins[2] + w;
-            const int tiles = g.k_pooled.rows(), blocks = (tiles + 1) / 2, n = num_chunks(tiles);
+            const int tiles = g.k_pooled.rows(), blocks = (tiles + 1) / 2, n = num_chunks(tiles), total = total_chunks(ins, tiles);
             const bool active = m < blocks;
             const float inv_sqrt_d = 0.08838834764831845f; // 1 / sqrt(128)
 
@@ -173,7 +192,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
                     fence_reads_before_tma();
                     __syncwarp();
                     kittens::warp::arrive(s.semaphores()[1 + RING + slot]); // empty
-                    if (c >= n - RING) s.warp_finish_page(pid, 1); // last chunk in this page
+                    if (c >= total - RING) s.warp_finish_page(pid, 1); // last chunk in this page
 
                     d0 *= inv_sqrt_d;
                     d1 *= inv_sqrt_d;
@@ -189,6 +208,46 @@ struct VsaSelectOp : megakernel::NoOp<config> {
             }
             fence_reads_before_tma();
             s.warp_finish_page(qpid, 1);
+
+            // the gate's coarse branch: softmax(scores) @ v_pooled for both tiles, summed over key tiles in order
+            if (ins[3] & SCORES) {
+                probs_t p0, p1;
+                #pragma unroll
+                for (int c = 0; c < MAX_CHUNKS; ++c) {
+                    const bool real = KEYS * c + lane < tiles; // slots past the last tile get probability 0
+                    p0[c][0] = real ? from_key(key0[c]) : -INFINITY;
+                    p1[c][0] = real ? from_key(key1[c]) : -INFINITY;
+                }
+                softmax(p0);
+                softmax(p1);
+                float4 acc0 = {0.f, 0.f, 0.f, 0.f}, acc1 = acc0; // channels 4 lane .. 4 lane + 3
+                #pragma unroll
+                for (int c = 0; c < MAX_CHUNKS; ++c) {
+                    if (c < n) {
+                        const int chunk = n + c, slot = chunk % RING, pid = s.pid(1 + slot);
+                        kittens::wait(s.semaphores()[1 + slot], (chunk / RING) & 1);
+                        const float4 *vr = reinterpret_cast<const float4 *>(s.pages[pid].data) + lane;
+                        if (active) {
+                            const int rows = min(KEYS, tiles - KEYS * c);
+                            for (int j = 0; j < rows; ++j) {
+                                const float a = __shfl_sync(0xffffffffu, p0[c][0], j), b = __shfl_sync(0xffffffffu, p1[c][0], j);
+                                const float4 v = vr[j * (H3_HEAD_DIM / 4)];
+                                acc0.x = fmaf(a, v.x, acc0.x); acc0.y = fmaf(a, v.y, acc0.y); acc0.z = fmaf(a, v.z, acc0.z); acc0.w = fmaf(a, v.w, acc0.w);
+                                acc1.x = fmaf(b, v.x, acc1.x); acc1.y = fmaf(b, v.y, acc1.y); acc1.z = fmaf(b, v.z, acc1.z); acc1.w = fmaf(b, v.w, acc1.w);
+                            }
+                        }
+                        fence_reads_before_tma();
+                        __syncwarp();
+                        kittens::warp::arrive(s.semaphores()[1 + RING + slot]); // empty
+                        if (chunk >= total - RING) s.warp_finish_page(pid, 1);
+                    }
+                }
+                if (active) {
+                    float4 *coarse = reinterpret_cast<float4 *>(g.vsa_coarse.raw_ptr + ((size_t)h * tiles + 2 * m) * H3_HEAD_DIM) + lane;
+                    coarse[0] = acc0;
+                    if (2 * m + 1 < tiles) coarse[H3_HEAD_DIM / 4] = acc1;
+                }
+            }
             if (!active) {
                 consumers_signal_done(g, s); // idle warps still join the sync
                 return;

@@ -123,10 +123,12 @@ struct NormModQuantOp : megakernel::NoOp<config> {
             const int t_bot = row_bot < S ? g.adaln_index.raw_ptr[row_bot] : 0;
             const int shift_off = s.instruction()[2], scale_off = s.instruction()[3]; // column offsets into a table row (norm1: base, base+H; norm2: base+3H, base+4H)
             const long long stride = g.adaln_table.cols();
-            const kittens::bf16 *shift_top = g.adaln_table.raw_ptr + t_top * stride + shift_off;
-            const kittens::bf16 *scale_top = g.adaln_table.raw_ptr + t_top * stride + scale_off;
-            const kittens::bf16 *shift_bot = g.adaln_table.raw_ptr + t_bot * stride + shift_off;
-            const kittens::bf16 *scale_bot = g.adaln_table.raw_ptr + t_bot * stride + scale_off;
+            const int layer = s.instruction()[LAYER_WORD];
+            const kittens::bf16 *table = g.adaln_table.raw_ptr + layer * g.adaln_table.rows() * stride; // this layer's table
+            const kittens::bf16 *shift_top = table + t_top * stride + shift_off;
+            const kittens::bf16 *scale_top = table + t_top * stride + scale_off;
+            const kittens::bf16 *shift_bot = table + t_bot * stride + shift_off;
+            const kittens::bf16 *scale_bot = table + t_bot * stride + scale_off;
 
             s.wait_page_ready(s.pid(INPUT_PAGES)); // take ownership of the staging page before writing outputs to it
             uint8_t *out = reinterpret_cast<uint8_t *>(s.pages[s.pid(INPUT_PAGES)].data);
@@ -151,7 +153,7 @@ struct NormModQuantOp : megakernel::NoOp<config> {
 
                 // multiply by the learned weight (final part of rms norm)
                 kittens::rt_fl<16, 64>::row_vec wv; // one value per column, laid out to match xf
-                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, s.instruction()[5], i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
+                kittens::warp::load(wv, g.norm_weight_vec, {0, 0, 2 * layer + s.instruction()[5], i - NUM_CHUNKS}); // this chunk's 64 columns, bf16 -> FP32
                 kittens::warp::mul_col(xf, xf, wv); // each column * its weight
 
 
