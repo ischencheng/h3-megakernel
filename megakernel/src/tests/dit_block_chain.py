@@ -4,6 +4,7 @@ our stage read. An op that did not wait for its producers read zeros or partial 
 """
 
 import sys
+from dataclasses import replace
 
 import attn_qat_infer.api as api
 import torch
@@ -15,7 +16,7 @@ from fastvideo.models.dits.minimax_h3_fusions.swiglu import minimax_h3_swiglu
 from flashinfer import fp4_quantize, mm_fp4
 
 from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep it before the imports below
-from dit_block import D, H, HEADS, DitBlock, random_model
+from dit_block import D, H, HEADS, DitBlock, build_layers, random_model
 from scheduler import assign_to_sms, tensorize_instructions
 
 EPS = 1e-5
@@ -206,10 +207,43 @@ def run(mk, name, sizes):
     return ok, timing
 
 
+def run_layers(mk, layers=3):
+    """Several blocks in one launch must give exactly what one launch per block gives"""
+    models = [random_model(seed=i) for i in range(layers)]
+    x = models[0].x.clone()
+    separate = []
+    for m in models:
+        schedule = DitBlock.build(replace(models[0], linears=m.linears, norm1=m.norm1, norm2=m.norm2, norm_q=m.norm_q,
+                                          norm_k=m.norm_k, adaln_table=m.adaln_table))
+        schedule.globs.x = x  # every block updates the same x
+        tensorize_instructions(schedule.globs, assign_to_sms("rr", schedule=schedule))
+        separate.append(schedule.globs)
+    g = build_layers(models)
+    print(f"\n{layers} layers in one launch, {g.instructions.shape[1]} instructions per SM", flush=True)
+
+    def one_by_one():
+        x.copy_(models[0].x)
+        for s in separate:
+            mk.h3(*s.args())
+
+    def one_launch():
+        g.x.copy_(models[0].x)
+        mk.h3(*g.args())
+    one_by_one()
+    one_launch()
+    torch.cuda.synchronize()
+    ok = torch.equal(g.x, x) and bool(torch.isfinite(x).all())
+    print(f"  x differs in {int((g.x != x).sum())} of {x.numel()} values  {'PASS' if ok else 'FAIL'}")
+    print(f"  one launch {gpu_ms(one_launch):.3f} ms, {layers} launches {gpu_ms(one_by_one):.3f} ms", flush=True)
+    return ok
+
+
 def main():
     cases = {"small": dict(text=100, audio=50, video=(4, 8, 8)),  # 7 tiles: partial tiles and an odd count
              "1344x768": {}}
     mk = build()
+    if sys.argv[1:2] == ["layers"]:  # "layers" or "layers 5"
+        raise SystemExit(0 if run_layers(mk, *map(int, sys.argv[2:])) else 1)
     results = [run(mk, name, cases[name]) for name in (sys.argv[1:] or cases)]
 
     print("\ntime per block (ms), FastVideo = the same ops one by one on the same padded rows (it runs the MLP without padding)")

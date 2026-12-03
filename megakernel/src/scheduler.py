@@ -15,6 +15,7 @@ from instructions import (
     NoOp,
 )
 
+LAYER_WORD = 28  # set by dit_block.build_layers
 SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
 TIMING_SLOTS = 128 # timing output for measuring performance
@@ -295,7 +296,7 @@ def assign_slots(instructions: list[Instruction]):
 def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
     num_padding = SIGNAL_SLOT_WORD - len(serialized)
-    assert num_padding >= 0
+    assert num_padding >= 1  # word 28 is the layer
     barrier_words = [slots.get(instruction.signal, 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
     return serialized + [0] * num_padding + barrier_words
 

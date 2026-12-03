@@ -14,7 +14,9 @@ from instructions import (
     AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
-from scheduler import DAG_Node, ScheduleBuilder
+from scheduler import (
+    LAYER_WORD, SIGNAL_SLOT_WORD, DAG_Node, ScheduleBuilder, assign_to_sms, tensorize_instructions,
+)
 
 H, HEADS, D, FFN = 5376, 56, 128, 14336  # must match h3.cuh
 TILE = 128
@@ -136,42 +138,52 @@ def repack_fc1(fc1: Nvfp4Linear):
     return fc1.packed[perm], scales
 
 
+def block_params(model: DitBlockModel) -> DitBlockParams:
+    lin = model.linears
+    qkv = [lin[n] for n in ("to_q", "to_k", "to_v", "to_gate_compress")]
+    assert len({l.input_gsf for l in qkv}) == 1, "q, k, v and gate read one quantized input, so they need one input_gsf"
+    alpha = lambda l: 1.0 / (l.input_gsf * l.gsf)
+    flags, spans = VsaSelect.spans_for(model.tile_sizes.numel(), model.prefix, model.video_spans,
+                                       (model.sparsity,) * len(model.video_spans), model.sparsity, True)
+    return DitBlockParams(
+        gsf_qkv=qkv[0].input_gsf, alpha_qkv=tuple(alpha(l) for l in qkv),
+        gsf_out=lin["to_out"].input_gsf, alpha_out=alpha(lin["to_out"]),
+        gsf_fc1=lin["fc_in"].input_gsf, alpha_fc1=alpha(lin["fc_in"]),
+        gsf_fc2=lin["fc_out"].input_gsf, alpha_fc2=alpha(lin["fc_out"]),
+        vsa_flags=flags, vsa_spans=spans, vsa_prefix=model.prefix)
+
+
+def block_weights(model: DitBlockModel) -> dict[str, Tensor]:
+    """The globals that differ per layer"""
+    lin = model.linears
+    qkv = [lin[n] for n in ("to_q", "to_k", "to_v", "to_gate_compress")]
+    w_fc1_packed, w_fc1_scales = repack_fc1(lin["fc_in"])
+    return dict(
+        norm_weight_vec=torch.stack([model.norm1, model.norm2]), adaln_table=model.adaln_table,
+        q_norm_weight=model.norm_q, k_norm_weight=model.norm_k,
+        w_packed=torch.cat([l.packed for l in qkv]), w_scales=torch.cat([l.scales for l in qkv]),
+        w_out_packed=lin["to_out"].packed, w_out_scales=lin["to_out"].scales,
+        w_fc1_packed=w_fc1_packed, w_fc1_scales=w_fc1_scales,
+        w_fc2_packed=lin["fc_out"].packed, w_fc2_scales=lin["fc_out"].scales)
+
+
 class DitBlock(ScheduleBuilder):
     @classmethod
     def make_globals(cls, model: DitBlockModel) -> DitBlockGlobals:
-        lin = model.linears
-        qkv = [lin[n] for n in ("to_q", "to_k", "to_v", "to_gate_compress")]
-        assert len({l.input_gsf for l in qkv}) == 1, "q, k, v and gate read one quantized input, so they need one input_gsf"
-        alpha = lambda l: 1.0 / (l.input_gsf * l.gsf)
         rows, tiles = model.x.shape[0], model.tile_sizes.numel()
         blocks = rows // TILE
-        flags, spans = VsaSelect.spans_for(tiles, model.prefix, model.video_spans,
-                                           (model.sparsity,) * len(model.video_spans), model.sparsity, True)
-        params = DitBlockParams(
-            gsf_qkv=qkv[0].input_gsf, alpha_qkv=tuple(alpha(l) for l in qkv),
-            gsf_out=lin["to_out"].input_gsf, alpha_out=alpha(lin["to_out"]),
-            gsf_fc1=lin["fc_in"].input_gsf, alpha_fc1=alpha(lin["fc_in"]),
-            gsf_fc2=lin["fc_out"].input_gsf, alpha_fc2=alpha(lin["fc_out"]),
-            vsa_flags=flags, vsa_spans=spans, vsa_prefix=model.prefix)
-
         zeros = lambda *shape, dtype=torch.uint8: torch.zeros(shape, dtype=dtype, device=model.x.device)
         bf16, f32_t, i32 = torch.bfloat16, torch.float32, torch.int32
-        w_fc1_packed, w_fc1_scales = repack_fc1(lin["fc_in"])
         q_fp4, k_fp4, v_fp4 = zeros(HEADS, rows, D // 2), zeros(HEADS, rows, D // 2), zeros(HEADS, D, rows // 2)
         q_sf, k_sf, v_sf = zeros(HEADS, rows, D // 16), zeros(HEADS, rows, D // 16), zeros(HEADS, D, rows // 16)
         tile_sizes = F.pad(model.tile_sizes, (0, 2 * blocks - tiles)).to(i32)
 
         return DitBlockGlobals(
-            device=model.x.device, params=params,
+            device=model.x.device, params=block_params(model),
             # weights and inputs
+            **block_weights(model),
             x=model.x.clone(),  # updated in place
-            norm_weight_vec=torch.stack([model.norm1, model.norm2]),
-            adaln_table=model.adaln_table, adaln_index=model.adaln_index,
-            w_packed=torch.cat([l.packed for l in qkv]), w_scales=torch.cat([l.scales for l in qkv]),
-            q_norm_weight=model.norm_q, k_norm_weight=model.norm_k, rope_cos=model.rope_cos, rope_sin=model.rope_sin,
-            w_out_packed=lin["to_out"].packed, w_out_scales=lin["to_out"].scales,
-            w_fc1_packed=w_fc1_packed, w_fc1_scales=w_fc1_scales,
-            w_fc2_packed=lin["fc_out"].packed, w_fc2_scales=lin["fc_out"].scales,
+            adaln_index=model.adaln_index, rope_cos=model.rope_cos, rope_sin=model.rope_sin,
             tile_sizes=tile_sizes, kv_valid=tile_sizes,
             # intermediates
             packed=zeros(rows, H // 2), scales=zeros(blocks * (H // 64), 512),
@@ -220,7 +232,7 @@ class DitBlock(ScheduleBuilder):
             ("norm2", [(NormModQuant(r, 3 * H, 4 * H, f32_bits(p.gsf_fc1), 1), ("out", r), ("norm2", r)) for r in blocks]),
             ("fc1", [(GemmFc1(r, c, f32_bits(p.alpha_fc1), f32_bits(p.gsf_fc2)), ("norm2", r), ("fc1", r))
                      for r in blocks for c in range(2 * FFN // TILE)]),
-            ("fc2", [(GemmFc2(r, c, f32_bits(p.alpha_fc2), 5 * H), ("fc1", r), ("fc2", r))
+            ("fc2", [(GemmFc2(r, c, f32_bits(p.alpha_fc2), 5 * H), ("fc1", r), ("block",))  # the next layer's norm1 waits for the whole block
                      for r in blocks for c in range(H // TILE)]),
         ]
         names = [name for name, _ in stages]
@@ -238,3 +250,44 @@ class DitBlock(ScheduleBuilder):
             if name == stop_after_op:
                 break
         return nodes, DAG_Node(NoOp(), stage_nodes)
+
+
+def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
+    """One launch that runs len(models) blocks in a row on models[0]'s inputs.
+    Builds the instructions of one block, then copies them per layer and overwrites what differs"""
+    schedule = DitBlock.build(models[0])
+    g = schedule.globs
+    params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
+    for name in weights[0]:
+        setattr(g, name, torch.stack([w[name] for w in weights]))
+    g.norm_weight_vec = g.norm_weight_vec.flatten(0, 1)  # [2 * layers, 5376]
+
+    tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
+    base, slots = g.instructions, g.barriers.numel() - 1  # [SMs, instructions, 32], barrier slots of one block
+    signal, wait, count = SIGNAL_SLOT_WORD, SIGNAL_SLOT_WORD + 1, SIGNAL_SLOT_WORD + 2
+    is_op = lambda ins: base[..., 0] == ins.opcode()
+    norm1, norm2 = is_op(NormModQuant) & (base[..., 5] == 0), is_op(NormModQuant) & (base[..., 5] == 1)
+    qkv, fc2 = is_op(GemmQkv), is_op(GemmFc2)
+    block_slot, block_count = base[fc2][0, signal].item(), int(fc2.sum())
+
+    layers = []
+    for l, p in enumerate(params):
+        assert (p.vsa_flags, p.vsa_spans, p.vsa_prefix) == (params[0].vsa_flags, params[0].vsa_spans, params[0].vsa_prefix)
+        ins = base.clone()
+        ins[..., LAYER_WORD] = l
+        ins[..., signal] += (base[..., signal] > 0) * l * slots  # every layer has its own slots
+        ins[..., wait] += (base[..., count] > 0) * l * slots
+        if l > 0:  # layers share the buffers, so wait for all of the layer before
+            ins[..., wait][norm1] = block_slot + (l - 1) * slots
+            ins[..., count][norm1] = block_count
+        alpha_qkv = torch.tensor([f32_bits(a) for a in p.alpha_qkv], dtype=torch.int32, device=base.device)
+        ins[..., 3][qkv] = alpha_qkv[(base[..., 2][qkv] // HEADS).long()]
+        for mask, word, value in ((norm1, 4, p.gsf_qkv), (is_op(AttnGate), 3, p.gsf_out), (is_op(GemmOut), 3, p.alpha_out),
+                                  (norm2, 4, p.gsf_fc1), (is_op(GemmFc1), 3, p.alpha_fc1), (is_op(GemmFc1), 4, p.gsf_fc2),
+                                  (fc2, 3, p.alpha_fc2)):
+            ins[..., word][mask] = f32_bits(value)
+        layers.append(ins)
+    g.instructions = torch.cat(layers, dim=1)
+    g.timings = torch.zeros(*g.instructions.shape[:2], g.timings.shape[-1], dtype=torch.int32, device=base.device)
+    g.barriers = torch.zeros(len(models) * slots + 1, dtype=torch.int32, device=base.device)
+    return g
