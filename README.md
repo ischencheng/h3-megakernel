@@ -5,7 +5,7 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 
 ### Performance Results
 ![](img/cumulative_per_stage_ldmatrix.png)
-![](img/bubbles.png)
+![](img/bubbles_with_nvbit.png)
 *Small variance between the two charts due to different testing runs*
 
 
