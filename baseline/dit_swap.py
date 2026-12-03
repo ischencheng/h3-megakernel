@@ -10,12 +10,14 @@ import torch.nn.functional as F
 from fastvideo.layers.quantization.nvfp4_config import H3_NVFP4_DIT_INPUT_SF_NAME
 from fastvideo.models.dits import minimax_h3
 
+from harness import check
+
 sys.path.insert(0, "/root/h3mk/megakernel/src" if Path("/root/h3mk").exists()
                 else str(Path(__file__).resolve().parents[1] / "megakernel" / "src"))
 from build import build
 from dit_block import TILE, DitBlockModel, Nvfp4Linear, build_layers
 
-ARMS = ("fastvideo", "megakernel")
+ARMS = ("fastvideo", "megakernel", "compare")  # compare: each runs the first step's 50 blocks, the rest is fastvideo
 _MODEL = minimax_h3.MiniMaxH3Transformer3DModel.forward
 _BLOCK = minimax_h3.MiniMaxH3TransformerBlock.forward
 bf16 = torch.bfloat16
@@ -25,6 +27,36 @@ def linear(l):
     input_gsf = getattr(l, H3_NVFP4_DIT_INPUT_SF_NAME, None)  # only fc_in and fc_out are calibrated
     return Nvfp4Linear(l._nvfp4_weight.view(torch.uint8), l._nvfp4_weight_scale.view(torch.uint8).reshape(-1, 512),
                        1.0 / float(l._nvfp4_alpha), 1.0 if input_gsf is None else float(input_gsf))
+
+
+# when each stage of each block started and ended in the last launch, and what the SMs spent on it (per SM), in cycles of
+# the kernel's own clock. slots in megakernel/include/util.cuh: storer end 10, consumer warp w 11 + 2w to 12 + 2w, producers done 45
+def stage_cycles(g, layers):
+    stages = {(3, 0): "norm1", (9, 0): "qkv", (5, 0): "pool", (6, 0): "quant", (7, 0): "select", (8, 0): "sparse",
+              (13, 0): "gate", (10, 0): "out", (3, 1): "norm2", (11, 0): "fc1", (12, 0): "fc2"}  # (opcode, 1 for norm2)
+    wrap = lambda d: (d + 2**31) % 2**32 - 2**31  # the clock is 32 bits and wraps during a launch
+    sms, n = g.instructions.shape[0], g.instructions.shape[1] // layers
+    blocks, ends = [], []
+    for l in range(layers):
+        ins, t = g.instructions[:, l * n:(l + 1) * n].cpu(), g.timings[:, l * n:(l + 1) * n, :46].cpu().long()
+        ref = t[..., 11]
+        first = wrap(t[..., 11:27:2] - ref[..., None]).amin(-1)
+        last = wrap(t[..., 12:28:2] - ref[..., None]).amax(-1)
+        ready = torch.maximum(first, torch.where(ins[..., 31] > 0, wrap(t[..., 45] - ref), first))
+        stored = torch.maximum(last, wrap(t[..., 10] - ref))
+        ends.append(ref + last)
+        blocks.append((ins[..., 0], ins[..., 5] == 1, last - ready, ready - first, stored - last))
+    ends = torch.cat(ends, dim=1)
+    ends = ends[:, :1] + torch.nn.functional.pad(((ends[:, 1:] - ends[:, :-1]) % 2**32).cumsum(1), (1, 0))  # without wraps
+    rows = []
+    for l, (op, second, work, wait, store) in enumerate(blocks):
+        end = ends[:, l * n:(l + 1) * n]
+        for (code, norm2), name in stages.items():
+            mask = (op == code) & ((op == 3) & second == bool(norm2))
+            rows.append({"block": l, "stage": name, "ops": int(mask.sum()), "start_cycle": (end - work)[mask].min().item(),
+                         "end_cycle": (end + store)[mask].max().item(), "work_cycles": work[mask].sum().item() / sms,
+                         "wait_cycles": wait[mask].sum().item() / sms})
+    return {"launch_cycles": max(r["end_cycle"] for r in rows), "stages": rows}
 
 
 class DitSwap:
@@ -46,7 +78,7 @@ class DitSwap:
 
     def set_arm(self, arm):
         assert arm in ARMS, arm
-        self.arm, self.events = arm, []
+        self.arm, self.events, self.compared = arm, [], None
 
     # the globals that change every step, in tile order
     def inputs(self, meta, x, temb, adaln_indices, rotary_emb):
@@ -75,7 +107,8 @@ class DitSwap:
     @torch.no_grad()
     def block(self, module, x, temb, adaln_indices, rotary_emb, seq_len):
         first = module is self.blocks[0]
-        meta = minimax_h3.get_forward_context().attn_metadata
+        context = minimax_h3.get_forward_context()
+        meta = context.attn_metadata
         key = (tuple(meta.variable_block_sizes.tolist()), meta.video_tile_spans, float(meta.VSA_sparsity)) if first else None
         if first and key != self.key:  # in the warmup, so the arms do not time it
             t0 = time.time()
@@ -84,10 +117,37 @@ class DitSwap:
             self.key, self.build_s = key, time.time() - t0
             print(f"dit megakernel: {len(self.blocks)} blocks, {self.g.instructions.shape[1]} instructions per SM, "
                   f"built in {self.build_s:.0f} s", flush=True)
-        if self.arm == "fastvideo":
+        if self.arm == "fastvideo" or (self.arm == "compare" and context.current_timestep > 0):
             return _BLOCK(module, x, temb, adaln_indices, rotary_emb, seq_len)
         if not first:
             return x
+        inputs = (x, temb, adaln_indices, rotary_emb)
+        if self.arm == "megakernel":
+            return self.launch(meta, *inputs)
+        # nsys records only this; the syncs make each nvtx range as long as its gpu work
+        torch.cuda.synchronize()
+        torch.cuda.cudart().cudaProfilerStart()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        with torch.cuda.nvtx.range("fastvideo: 50 blocks"):
+            start.record()
+            theirs = x
+            for b in self.blocks:
+                theirs = _BLOCK(b, theirs, temb, adaln_indices, rotary_emb, seq_len)
+            end.record()
+            torch.cuda.synchronize()
+        with torch.cuda.nvtx.range("megakernel: 50 blocks"):
+            ours = self.launch(meta, *inputs)
+            torch.cuda.synchronize()
+        torch.cuda.cudart().cudaProfilerStop()
+        self.compared = {"fastvideo_ms": start.elapsed_time(end),
+                         "megakernel_ms": self.events[-1][0].elapsed_time(self.events[-1][1]),
+                         "update_vs_fastvideo": check.error_stats(ours.float() - x.float(), theirs.float() - x.float())}
+        print("dit compare, 50 blocks of step 1:", self.compared, flush=True)
+        self.compared["megakernel_cycles"] = stage_cycles(self.g, len(self.blocks))
+        return theirs
+
+    # all blocks in one launch, packed order in and out
+    def launch(self, meta, x, temb, adaln_indices, rotary_emb):
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
         for name, t in self.inputs(meta, x, temb, adaln_indices, rotary_emb).items():
@@ -101,4 +161,5 @@ class DitSwap:
     def report(self):
         torch.cuda.synchronize()
         steps = [s.elapsed_time(e) for s, e in self.events]
-        return {"arm": self.arm, "dit_launches": len(steps), "dit_blocks_ms": steps, "dit_build_s": self.build_s, "check_s": 0.0}
+        return {"arm": self.arm, "dit_launches": len(steps), "dit_blocks_ms": steps, "dit_build_s": self.build_s,
+                "compared": self.compared, "check_s": 0.0}
