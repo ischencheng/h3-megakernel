@@ -76,6 +76,8 @@ In Milestone 1 we replaced the MLP half of every DiT block. The request went fro
 
 In Milestone 2 we ran the video decoder's blocks as eight fused kernels each. The decoder went from 4.45 s to 2.61 s at 1344x768 and from 1.89 s to 1.12 s at 832x480, and the 1344x768 request from 30.9 s to 29.0 s. Details are in [Milestone 2](docs/milestones/m2.md#video-decoder).
 
+In Milestone 3 we ran all 26 decoder blocks in one megakernel launch. Its output is as close to FastVideo's as the fused blocks', but the 1344x768 decoder takes 6.57 s against 3.14 s for the fused blocks. Each of our megakernel ops is slower than the kernel it replaces. Details are in [Milestone 3](docs/milestones/m3.md#video-decoder-in-one-launch).
+
 ### Credits
 
 * [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) and [FastH3](https://huggingface.co/collections/FastVideo/fastvideo-fasth3) for the model weights
