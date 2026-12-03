@@ -78,6 +78,8 @@ In Milestone 2 we ran the video decoder's blocks as eight fused kernels each. Th
 
 In Milestone 3 we ran all 26 decoder blocks in one megakernel launch. Its output is as close to FastVideo's as the fused blocks', but the 1344x768 decoder takes 6.57 s against 3.14 s for the fused blocks. Each of our megakernel ops is slower than the kernel it replaces. Details are in [Milestone 3](docs/milestones/m3.md#video-decoder-in-one-launch).
 
+We then tried to make an 832x480 request real time on one GPU. Our DiT block went from 32.8 ms to 15.4 ms, 2.1x faster, which would bring the request to about 7.7 s against a 5 s target. The GEMMs alone need 2.7 s at the tensor pipe's peak, so real time needs fewer DiT forwards, not only faster kernels. Details are in [Toward real time at 832x480](docs/realtime-480p.md).
+
 ### Credits
 
 * [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) and [FastH3](https://huggingface.co/collections/FastVideo/fastvideo-fasth3) for the model weights

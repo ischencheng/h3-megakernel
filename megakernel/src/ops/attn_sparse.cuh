@@ -10,21 +10,23 @@
 
 struct AttnSparseOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_ATTN_SPARSE;
-    static constexpr int INPUT_PAGES = config::NUM_PAGES - 1;  // 4 for KVKV, 1 for Q and store
-    static constexpr int KV_STAGES = INPUT_PAGES / 2;
-    static constexpr int K_FULL = 0,                           // semaphore names
-                         V_FULL = KV_STAGES,
-                         KV_EMPTY = 2 * KV_STAGES,
-                         Q_FULL = 3 * KV_STAGES,
-                         Q_FREE = Q_FULL + 1,
-                         OUT_FULL = Q_FULL + 2,
-                         OUT_EMPTY = Q_FULL + 3,
-                         NUM_SEMAPHORES = Q_FULL + 4;
-    static constexpr int SF_OFFSET = 8192;  // byte offset of the scales within a page, after the 8 KB tile
+    // Two independent streams: the 4 warps of row half h (query rows 64h..64h+63) walk the listed key blocks that select
+    // any of their quarters, one 64-key half ("unit") at a time. Stream h has the K page (logical 2h) and the V page
+    // (2h + 1), each a ring of 3 unit slots; the loader warp fills stream 0 and Q, the launcher warp stream 1.
+    // Q is in logical page 4. A half with nothing selected for these rows is never loaded or computed
+    static constexpr int INPUT_PAGES = config::NUM_PAGES - 1;  // 4 for the two streams' K and V, 1 for Q
+    static constexpr int SLOTS = 3, UNIT = 4608;               // per page: 3 x (4 KB tile + 512 B scales)
+    static constexpr int K_FULL = 0, V_FULL = 1, K_EMPTY = 2, V_EMPTY = 3; // semaphore kinds, per stream and slot
+    static constexpr int Q_FULL = 2 * 4 * SLOTS, NUM_SEMAPHORES = Q_FULL + 1;
+    __device__ static inline constexpr int sem(int stream, int kind, int slot) { return (4 * stream + kind) * SLOTS + slot; }
+    static constexpr int SF_OFFSET = 8192;  // byte offset of the scales within the Q page, after the 8 KB tile
     static constexpr float FP4_SCALE_LOG2 = -2.584962500721156f;
 
-    using tile_t = kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>;
+    using tile_t = kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>;  // Q
+    using k_half_t = kittens::st_fp8e4m3<64, H3_HEAD_DIM / 2>; // 64 keys x 128 dims, 64-byte swizzle as Q
+    using v_half_t = kittens::st_fp8e4m3<H3_HEAD_DIM, 32>;     // 128 dims x 64 keys of V^T, 32-byte swizzle
     using sf_t = kittens::sv_bf<256>;
+    using sf_half_t = kittens::sv_bf<128>;
 
     /* offset helpers */
     __device__ static inline constexpr int sf_offset(int r, int chunk) {
@@ -90,25 +92,49 @@ struct AttnSparseOp : megakernel::NoOp<config> {
         return row * 64 + (((2 * chunk + ((lane >> 3) & 1)) ^ ((row >> 1) & 3)) << 4);
     }
 
-    // used for S = QK^T and O += PV^T, on the 8-row blocks n in [N0, N1) (QK of one 64-key half: [0, 8) or [8, 16)).
-    // b_ldsm = ldsm_offset(lane, chunk); scales of rows 8n + frag_row for n, n + 2, n + 4, n + 6 are the 4 consecutive
-    // words at sf_offset(8n) (n = 0, 1, 8, 9), so one 128-bit load covers 4 MMAs
-    template <int N0 = 0, int N1 = 16>
-    __device__ static inline void mma_row(float (&acc)[16][2][2], const uint32_t (&a)[4], uint32_t a_scale, uint32_t b_smem,
+    // S += Q K^T for the 8 key blocks of one K unit (keys 64 h_k .. of the block), into score n = N0 + 0..7.
+    // b_ldsm = ldsm_offset(lane, chunk) (64-byte rows); the unit's scales are one 512-byte vector at +4096, the original
+    // block-tile layout with r / 64 = 0: words of keys 8n + frag_row for local n, n + 2, n + 4, n + 6 are consecutive
+    template <int N0>
+    __device__ static inline void qk_unit(float (&acc)[16][2][2], const uint32_t (&a)[4], uint32_t a_scale, uint32_t unit,
                                           uint32_t b_ldsm, uint32_t sf_lane, int chunk) {
+        uint32_t b_scale[8];
+        #pragma unroll
+        for (int n = 0; n < 2; ++n)
+            asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(b_scale[n]), "=r"(b_scale[n + 2]), "=r"(b_scale[n + 4]), "=r"(b_scale[n + 6])
+                         : "r"(unit + 4096 + sf_lane + chunk * 256 + (8 * n % 16) * 16));
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            uint32_t b[4];
+            ldsm_x4(b, unit + b_ldsm + 1024 * p);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int n = 2 * p + j;
+                float *d = acc[N0 + n][0];
+                fp4_mma::fma(d[0], d[1], acc[N0 + n][1][0], acc[N0 + n][1][1], a[0], a[1], a[2], a[3], b[2 * j], b[2 * j + 1],
+                             d[0], d[1], acc[N0 + n][1][0], acc[N0 + n][1][1], a_scale, b_scale[n]);
+            }
+        }
+    }
+
+    // O += P V for one V unit (the 64 keys of a key half): 128 dims x 32 bytes, 32-byte swizzle as GemmT's B, so lane L
+    // reads dims 8 (2p + (L >> 4)) + (L & 7), bytes 16 ((L >> 3) & 1). Scales: dims 0-63 at +4096, 64-127 at +4352,
+    // each the key half's 256 bytes of the block layout: dim r at (r % 16) * 16 + ((r % 64) / 16) * 4
+    __device__ static inline void pv_unit(float (&acc)[16][2][2], const uint32_t (&a)[4], uint32_t a_scale, uint32_t unit,
+                                          uint32_t v_ldsm, uint32_t sf_lane) {
         uint32_t b_scale[16];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const int n = (g & 1) + 8 * (g >> 1); // 0, 1, 8, 9
-            if (n < N0 || n >= N1) continue;
             asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
                          : "=r"(b_scale[n]), "=r"(b_scale[n + 2]), "=r"(b_scale[n + 4]), "=r"(b_scale[n + 6])
-                         : "r"(b_smem + sf_lane + sf_offset(8 * n, chunk)));
+                         : "r"(unit + 4096 + (n / 8) * 256 + sf_lane + (8 * n % 16) * 16));
         }
         #pragma unroll
-        for (int p = N0 / 2; p < N1 / 2; ++p) {
+        for (int p = 0; p < 8; ++p) {
             uint32_t b[4];
-            ldsm_x4(b, b_smem + b_ldsm + 1024 * p);
+            ldsm_x4(b, unit + v_ldsm + 512 * p);
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int n = 2 * p + j;
@@ -118,131 +144,121 @@ struct AttnSparseOp : megakernel::NoOp<config> {
         }
     }
 
-    // 1 controller warp. these two functions are run after megakernel::controller::main_loop()
+    static_assert(config::SETMAXNREG, "stream 1 is loaded by the launcher warp, which exists only with SETMAXNREG");
+
     struct controller {
-        // calculates the release order of the pages for the NEXT instruction's controller to start loading into those pages asap
+        // the next instruction's logical page l is this one's release_lid(l): Q's page is freed first and stays the Q page,
+        // each stream's pages stay that stream's, so an attention instruction after this one can start a stream early
         template <typename globals>
         static __device__ int release_lid(const globals &g, typename config::instruction_t &instruction, int &query) {
-            if (query == INPUT_PAGES) return INPUT_PAGES;
-            // VSA_SELECT may still be writing this count: any value gives a valid page order, but all lanes must use the same one
-            const int count = __shfl_sync((1u << INPUT_PAGES) - 1, g.q2k_num[{0, 0, instruction[1], instruction[2]}], 0);
-            const int num_blocks = max(count, 1);  // always 0,1,2,3 (audio), then whatever top k chose
-            const int last_stage = (num_blocks - 1) % KV_STAGES;
-            return (2 * (last_stage + 1) + query) % INPUT_PAGES;
+            return query;
         }
-
-        // these semaphores are the mechanism for inter-warp synchronization
         template <typename globals>
         static __device__ int init_semaphores(const globals &g, megakernel::state<config> &s) {
             #pragma unroll
-            for (int i = 0; i < KV_STAGES; ++i) {
-                // waited on by consumers. loader signals that the K tiles are loaded into smem via tma, and the consumers can start calculating
-                kittens::init_semaphore(s.semaphores()[K_FULL + i], 1);
-                // waited on by consumers. loader signals that the V tiles are loaded into smem via tma, and the consumers can start calculating
-                kittens::init_semaphore(s.semaphores()[V_FULL + i], 1);
-                // waited on by loader. all 8 consumers signal that they are done with this stage
-                kittens::init_semaphore(s.semaphores()[KV_EMPTY + i], config::NUM_CONSUMER_WARPS * kittens::WARP_THREADS);
-            }
-            // waited on by consumers. loader signals that the Q tile is loaded via tma, and the consumers can start calculating
+            for (int h = 0; h < 2; ++h)
+                #pragma unroll
+                for (int i = 0; i < SLOTS; ++i) {
+                    kittens::init_semaphore(s.semaphores()[sem(h, K_FULL, i)], 1);  // the unit's K landed
+                    kittens::init_semaphore(s.semaphores()[sem(h, V_FULL, i)], 1);  // its V landed
+                    // every thread of the stream's 4 warps is done with the slot's K (after QK) or V (after PV)
+                    kittens::init_semaphore(s.semaphores()[sem(h, K_EMPTY, i)], 4 * kittens::WARP_THREADS);
+                    kittens::init_semaphore(s.semaphores()[sem(h, V_EMPTY, i)], 4 * kittens::WARP_THREADS);
+                }
             kittens::init_semaphore(s.semaphores()[Q_FULL], 1);
-            // waited on by consumers. other consumers signal that their Q subtile has been copied to registers, and page 5 can be rewritten with O
-            kittens::init_semaphore(s.semaphores()[Q_FREE], config::NUM_CONSUMER_WARPS);
-            // waited on by storer. all 8 consumers signal that one half of O has been written into page 5, and the storer can store back to globals
-            kittens::init_semaphore(s.semaphores()[OUT_FULL], config::NUM_CONSUMER_WARPS);
-            // waited on by consumers. the storer signals that it's done writing the first half of O to gmem, and the consumers can write the second half
-            kittens::init_semaphore(s.semaphores()[OUT_EMPTY], 1);
             return NUM_SEMAPHORES;
         }
     };
 
-    // 1 loader warp (only one thread)
-    struct loader {
-        template <typename globals>
-        static __device__ void run(const globals &g, megakernel::state<config> &s) {
-            if (kittens::laneid() != 0) return;  // a single thread does all of this!
-            wait_for_producers(g, s);
-            const int head = s.instruction()[1], q_block = s.instruction()[2];  // this SM operates on the 128 rows starting at head, q_block
-            const int num_blocks = g.q2k_num[{0, 0, head, q_block}];  // always 0,1,2,3 (audio), then whatever top k chose
-            const int kv_blocks = g.attn_q.rows() / 128;  // always 334, padded S (42752) / 128
-
-            auto load_q = [&]() {
-                const int q_pid = s.pid(INPUT_PAGES);
-                s.wait_page_ready(q_pid);
-                uint8_t *page = reinterpret_cast<uint8_t *>(s.pages[q_pid].data);
-                auto &q = *reinterpret_cast<tile_t *>(page);
-                auto &sf0 = *reinterpret_cast<sf_t *>(page + SF_OFFSET);
-                auto &sf1 = *reinterpret_cast<sf_t *>(page + SF_OFFSET + 512);
-                kittens::tma::expect(s.semaphores()[Q_FULL], q, sf0, sf1);
-                megakernel::tma::load_async(q, g.attn_q, {0, head, q_block, 0}, s.semaphores()[Q_FULL]);
-                megakernel::tma::load_async(sf0, g.attn_q_scales, {0, 0, 2 * (head * kv_blocks + q_block), 0}, s.semaphores()[Q_FULL]);
-                megakernel::tma::load_async(sf1, g.attn_q_scales, {0, 0, 2 * (head * kv_blocks + q_block) + 1, 0}, s.semaphores()[Q_FULL]);
-            };
-
-            for (int i = 0; i < num_blocks; ++i) {
-                if (i == KV_STAGES) load_q();  // load in Q 3rd (into page 5)
-                const int stage = i % KV_STAGES;
-                const int kv = g.q2k_idx[{0, head, q_block, num_blocks - 1 - i}];  // which specific kv blocks?
-                const int k_pid = s.pid(2 * stage), v_pid = s.pid(2 * stage + 1);
-
-                // we need to wait for the PREVIOUS instruction on this SM to free up these smem pages for the loader to tma into for the first K,V
-                if (i < KV_STAGES) {
-                    s.wait_page_ready(k_pid);
+    // one thread loads stream h: for each listed block (in list order, last entry first) and each key half that selects a
+    // quarter of the stream's rows, the K unit and the V unit into slot u % 3 of the stream's pages
+    template <typename globals>
+    static __device__ void load_stream(const globals &g, megakernel::state<config> &s, int h) {
+        const int head = s.instruction()[1], q_block = s.instruction()[2];
+        const int num_blocks = g.q2k_num[{0, 0, head, q_block}];
+        const int kv_blocks = g.attn_q.rows() / 128;
+        const int k_pid = s.pid(2 * h), v_pid = s.pid(2 * h + 1);
+        uint8_t *k_page = reinterpret_cast<uint8_t *>(s.pages[k_pid].data), *v_page = reinterpret_cast<uint8_t *>(s.pages[v_pid].data);
+        int u = 0;
+        for (int i = 0; i < num_blocks; ++i) {
+            const int pos = num_blocks - 1 - i;
+            const int mine = (reinterpret_cast<const uint8_t &>(g.q2k_quad[{0, head, q_block, pos}]) >> (2 * h)) & 3;
+            if (!mine) continue;
+            const int kv = g.q2k_idx[{0, head, q_block, pos}];
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (!((mine >> half) & 1)) continue;
+                const int slot = u % SLOTS;
+                if (u == 0) {
+                    s.wait_page_ready(k_pid);  // the previous instruction frees the pages
                     s.wait_page_ready(v_pid);
                 }
-                // otherwise, we're waiting on this instruction's own consumer warps to release that semaphore (technically a spin wait)
-                else kittens::wait(s.semaphores()[KV_EMPTY + stage], (i / KV_STAGES - 1) & 1);
+                if (u >= SLOTS) kittens::wait(s.semaphores()[sem(h, K_EMPTY, slot)], (u / SLOTS - 1) & 1);
+                auto &k = *reinterpret_cast<k_half_t *>(k_page + slot * UNIT);
+                auto &k_sf = *reinterpret_cast<sf_t *>(k_page + slot * UNIT + 4096);
+                kittens::tma::expect(s.semaphores()[sem(h, K_FULL, slot)], k, k_sf);
+                megakernel::tma::load_async(k, g.attn_k, {0, head, 2 * kv + half, 0}, s.semaphores()[sem(h, K_FULL, slot)]);
+                megakernel::tma::load_async(k_sf, g.attn_k_scales, {0, 0, 2 * (head * kv_blocks + kv) + half, 0}, s.semaphores()[sem(h, K_FULL, slot)]);
 
-                // tma k (and scales) into the 1st or 3rd smem page
-                uint8_t *k_page = reinterpret_cast<uint8_t *>(s.pages[k_pid].data);
-                auto &k = *reinterpret_cast<tile_t *>(k_page);
-                auto &k_sf0 = *reinterpret_cast<sf_t *>(k_page + SF_OFFSET);
-                auto &k_sf1 = *reinterpret_cast<sf_t *>(k_page + SF_OFFSET + 512);
-                kittens::tma::expect(s.semaphores()[K_FULL + stage], k, k_sf0, k_sf1);
-                megakernel::tma::load_async(k, g.attn_k, {0, head, kv, 0}, s.semaphores()[K_FULL + stage]);
-                megakernel::tma::load_async(k_sf0, g.attn_k_scales, {0, 0, 2 * (head * kv_blocks + kv), 0}, s.semaphores()[K_FULL + stage]);
-                megakernel::tma::load_async(k_sf1, g.attn_k_scales, {0, 0, 2 * (head * kv_blocks + kv) + 1, 0}, s.semaphores()[K_FULL + stage]);
-
-                // tma v (and scales) into the 2nd or 4th smem page
-                uint8_t *v_page = reinterpret_cast<uint8_t *>(s.pages[v_pid].data);
-                auto &v = *reinterpret_cast<tile_t *>(v_page);
-                auto &v_sf0 = *reinterpret_cast<sf_t *>(v_page + SF_OFFSET);
-                auto &v_sf1 = *reinterpret_cast<sf_t *>(v_page + SF_OFFSET + 512);
-                kittens::tma::expect(s.semaphores()[V_FULL + stage], v, v_sf0, v_sf1);
-                megakernel::tma::load_async(v, g.attn_vt, {0, head, 0, kv}, s.semaphores()[V_FULL + stage]);
-                megakernel::tma::load_async(v_sf0, g.attn_vt_scales, {0, 0, 2 * head * kv_blocks + kv, 0}, s.semaphores()[V_FULL + stage]);
-                megakernel::tma::load_async(v_sf1, g.attn_vt_scales, {0, 0, (2 * head + 1) * kv_blocks + kv, 0}, s.semaphores()[V_FULL + stage]);
+                if (u >= SLOTS) kittens::wait(s.semaphores()[sem(h, V_EMPTY, slot)], (u / SLOTS - 1) & 1);
+                auto &v = *reinterpret_cast<v_half_t *>(v_page + slot * UNIT);
+                auto &v_sf0 = *reinterpret_cast<sf_half_t *>(v_page + slot * UNIT + 4096);
+                auto &v_sf1 = *reinterpret_cast<sf_half_t *>(v_page + slot * UNIT + 4352);
+                kittens::tma::expect(s.semaphores()[sem(h, V_FULL, slot)], v, v_sf0, v_sf1);
+                megakernel::tma::load_async(v, g.attn_vt, {0, head, 0, 2 * kv + half}, s.semaphores()[sem(h, V_FULL, slot)]);
+                megakernel::tma::load_async(v_sf0, g.attn_vt_scales, {0, 0, 2 * head * kv_blocks + kv, half}, s.semaphores()[sem(h, V_FULL, slot)]);
+                megakernel::tma::load_async(v_sf1, g.attn_vt_scales, {0, 0, (2 * head + 1) * kv_blocks + kv, half}, s.semaphores()[sem(h, V_FULL, slot)]);
+                ++u;
             }
+        }
+    }
 
-            // load Q into the last (5th) smem page
-            if (num_blocks <= KV_STAGES) load_q();
+    struct loader { // Q, then stream 0
+        template <typename globals>
+        static __device__ void run(const globals &g, megakernel::state<config> &s) {
+            if (kittens::laneid() != 0) return;
+            wait_for_producers(g, s);
+            const int head = s.instruction()[1], q_block = s.instruction()[2];
+            const int kv_blocks = g.attn_q.rows() / 128;
+            const int q_pid = s.pid(INPUT_PAGES);
+            s.wait_page_ready(q_pid);
+            uint8_t *page = reinterpret_cast<uint8_t *>(s.pages[q_pid].data);
+            auto &q = *reinterpret_cast<tile_t *>(page);
+            auto &sf0 = *reinterpret_cast<sf_t *>(page + SF_OFFSET);
+            auto &sf1 = *reinterpret_cast<sf_t *>(page + SF_OFFSET + 512);
+            kittens::tma::expect(s.semaphores()[Q_FULL], q, sf0, sf1);
+            megakernel::tma::load_async(q, g.attn_q, {0, head, q_block, 0}, s.semaphores()[Q_FULL]);
+            megakernel::tma::load_async(sf0, g.attn_q_scales, {0, 0, 2 * (head * kv_blocks + q_block), 0}, s.semaphores()[Q_FULL]);
+            megakernel::tma::load_async(sf1, g.attn_q_scales, {0, 0, 2 * (head * kv_blocks + q_block) + 1, 0}, s.semaphores()[Q_FULL]);
+            load_stream(g, s, 0);
         }
     };
 
-    // 8 consumer warps
+    struct launcher { // stream 1, on the launcher warp sm_120 has no other use for
+        template <typename globals>
+        static __device__ void run(const globals &g, megakernel::state<config> &s) {
+            if (kittens::laneid() != 0) return;
+            wait_for_producers(g, s);
+            load_stream(g, s, 1);
+        }
+    };
+
+    // 8 consumer warps: warp w has query rows 16w..16w+15 and belongs to stream w / 4
     struct consumer {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
-            const int warp = kittens::warpid(), lane = kittens::laneid();  // get the thread's warp and lane
+            const int warp = kittens::warpid(), lane = kittens::laneid();
             const int frag_row = lane / 4, frag_col = lane % 4;
             const int head = s.instruction()[1], q_block = s.instruction()[2];
             const float scale_log2 = __int_as_float(s.instruction()[3]);
-            kittens::wait(s.semaphores()[Q_FULL], 0);  // the loader waited for VSA_SELECT before loading Q, so q2k_num is final
-            const int num_blocks = g.q2k_num[{0, 0, head, q_block}];  // how many k blocks are we multiplying against? its not all of them (dense) - depends on the sparsity
-            const int row_half = warp / 4;
+            const int h = warp / 4; // stream
+            kittens::wait(s.semaphores()[Q_FULL], 0);  // the loader waited for VSA_SELECT before loading Q, so the lists are final
+            const int num_blocks = g.q2k_num[{0, 0, head, q_block}];
 
-            // edge case
-            for (int stage = num_blocks; stage < KV_STAGES; ++stage) {
-                #pragma unroll
-                for (int p = 0; p < 2; ++p) {
-                    s.wait_page_ready(s.pid(2 * stage + p));
-                    s.warp_finish_page(s.pid(2 * stage + p), 1);
-                }
-            }
-
-            // load in this warp's 16 rows of fp4 Q (16 * 8 consumers = 128, the whole SM's tile) and its scales
-            uint8_t *q_page = reinterpret_cast<uint8_t *>(s.pages[s.pid(INPUT_PAGES)].data);  // get the start addr of the whole 128x64 fp4 Q tile, interpret it as uint8
+            // load this warp's 16 rows of fp4 Q and its scales, then free Q's page
+            uint8_t *q_page = reinterpret_cast<uint8_t *>(s.pages[s.pid(INPUT_PAGES)].data);
             auto &qt = *reinterpret_cast<tile_t *>(q_page);
-            uint32_t q_frag[2][4], q_scale[2];  // q_frag is the portion of the Q tile this thread is responsible for: 2*4*8 fp4 values. q_scale is the 2*4 fp8 scales.
+            uint32_t q_frag[2][4], q_scale[2];
             #pragma unroll
             for (int chunk = 0; chunk < 2; ++chunk) {
                 #pragma unroll
@@ -251,48 +267,60 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                 q_scale[chunk] = *reinterpret_cast<uint32_t *>(q_page + sf_offset(16 * warp + frag_row + 8 * (lane % 2), chunk));
             }
             __syncwarp();
-            kittens::warp::arrive(s.semaphores()[Q_FREE]);  // Q is now in registers
-
-            // set up online softmax counters
-            float output[16][2][2] = {};
-            float row_max[2] = {-INFINITY, -INFINITY}, row_sum[2] = {0.f, 0.f};
-            const uint32_t frag[2] = {ldsm_offset(lane, 0), ldsm_offset(lane, 1)};  // ldmatrix addresses, swizzled
-            const uint32_t sf_lane = frag_row * 16;
-            uint32_t k_smem[KV_STAGES], v_smem[KV_STAGES]; // the stages' pages are fixed for the instruction
+            s.warp_finish_page(s.pid(INPUT_PAGES), 1);
+            // the other stream's pages: never touched by this warp, freed once the previous instruction freed them
             #pragma unroll
-            for (int st = 0; st < KV_STAGES; ++st) {
-                k_smem[st] = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[s.pid(2 * st)].data));
-                v_smem[st] = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[s.pid(2 * st + 1)].data));
+            for (int p = 0; p < 2; ++p) {
+                s.wait_page_ready(s.pid(2 * (1 - h) + p));
+                s.warp_finish_page(s.pid(2 * (1 - h) + p), 1);
             }
 
-            // the list entry of block i: key block, quarter mask and the valid keys of its halves; read one block ahead
+            float output[16][2][2] = {};
+            float row_max[2] = {-INFINITY, -INFINITY}, row_sum[2] = {0.f, 0.f};
+            const uint32_t k_ldsm[2] = {ldsm_offset(lane, 0), ldsm_offset(lane, 1)};  // 64-byte rows, swizzled
+            const uint32_t v_ldsm = swz32((8 * (lane >> 4) + (lane & 7)) * 32 + 16 * ((lane >> 3) & 1));
+            const uint32_t sf_lane = frag_row * 16;
+            const uint32_t k_base = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[s.pid(2 * h)].data));
+            const uint32_t v_base = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[s.pid(2 * h + 1)].data));
+
+            // list entries read one ahead: key block's quarter mask and the valid keys of its halves
             const int *list_idx = &g.q2k_idx[{0, head, q_block, 0}];
             const uint8_t *list_quad = reinterpret_cast<const uint8_t *>(&g.q2k_quad[{0, head, q_block, 0}]);
             const int *kv_valid = &g.kv_valid[{0, 0, 0, 0}];
-            int next_kv = 0, next_quad = 0, next_valid0 = 0, next_valid1 = 0;
-            auto fetch = [&](int i) { // list position num_blocks - 1 - i
-                next_kv = list_idx[num_blocks - 1 - i];
+            int next_quad = 0, next_valid0 = 0, next_valid1 = 0;
+            auto fetch = [&](int i) {
+                const int kv = list_idx[num_blocks - 1 - i];
                 next_quad = list_quad[num_blocks - 1 - i];
-                next_valid0 = kv_valid[2 * next_kv];
-                next_valid1 = kv_valid[2 * next_kv + 1];
+                next_valid0 = kv_valid[2 * kv];
+                next_valid1 = kv_valid[2 * kv + 1];
             };
             if (num_blocks > 0) fetch(0);
 
-            // one listed block with the key halves HALVES (bit 0: keys 0-63, bit 1: keys 64-127) of this warp's rows.
-            // An unselected half is not computed: the kernel used to mask it to -inf, which leaves the max, the row
-            // sum (ex2(-inf) = +0) and the selected half's P unchanged, and its P chunk was never multiplied
-            auto visit = [&]<int HALVES>(int stage, int phase, bool last_use, int quarter_mask, int valid0, int valid1) {
-                constexpr int N0 = HALVES == 2 ? 8 : 0, N1 = HALVES == 1 ? 8 : 16; // 8-key blocks n of the selected halves
-                constexpr int G0 = N0 / 4, G1 = N1 / 4;                            // 16-key groups
-                static_assert(KV_STAGES == 2);
-                const uint32_t ks = stage ? k_smem[1] : k_smem[0], vs = stage ? v_smem[1] : v_smem[0]; // no runtime index
-                kittens::wait(s.semaphores()[K_FULL + stage], phase);
+            // one entry with the selected key halves HALVES (bit 0: keys 0-63 = n 0-7, bit 1: keys 64-127 = n 8-15) in
+            // units u (and u + 1 for both). Same math as the block-at-a-time kernel on the selected halves
+            auto visit = [&]<int HALVES>(int u, int valid0, int valid1) {
+                constexpr int N0 = HALVES == 2 ? 8 : 0, N1 = HALVES == 1 ? 8 : 16;
+                constexpr int G0 = N0 / 4, G1 = N1 / 4;
+                constexpr int UNITS = HALVES == 3 ? 2 : 1;
+                int slot[UNITS], phase[UNITS];
+                #pragma unroll
+                for (int j = 0; j < UNITS; ++j) slot[j] = (u + j) % SLOTS, phase[j] = ((u + j) / SLOTS) & 1;
+
                 float score[16][2][2] = {};
                 #pragma unroll
-                for (int chunk = 0; chunk < 2; ++chunk)
-                    mma_row<N0, N1>(score, q_frag[chunk], q_scale[chunk], ks, frag[chunk], sf_lane, chunk);
+                for (int j = 0; j < UNITS; ++j) {
+                    kittens::wait(s.semaphores()[sem(h, K_FULL, slot[j])], phase[j]);
+                    const uint32_t unit = k_base + slot[j] * UNIT;
+                    constexpr int NOFF0 = HALVES == 2 ? 8 : 0;
+                    #pragma unroll
+                    for (int chunk = 0; chunk < 2; ++chunk) {
+                        if (j == 0) qk_unit<NOFF0>(score, q_frag[chunk], q_scale[chunk], unit, k_ldsm[chunk], sf_lane, chunk);
+                        else qk_unit<8>(score, q_frag[chunk], q_scale[chunk], unit, k_ldsm[chunk], sf_lane, chunk);
+                    }
+                }
                 fence_reads_before_tma();
-                if (last_use) s.warp_finish_page(s.pid(2 * stage), 1);
+                #pragma unroll
+                for (int j = 0; j < UNITS; ++j) arrive_all(s.semaphores()[sem(h, K_EMPTY, slot[j])]); // the K slots refill
 
                 // mask the keys past the valid ones of a selected half
                 if (((HALVES & 1) && valid0 != 64) || ((HALVES & 2) && valid1 != 64)) {
@@ -306,11 +334,10 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                                 if (mask_col(n, c) >= (n >= 8 ? limit1 : limit0)) score[n][r][c] = -INFINITY;
                 }
 
-                // perform online softmax operations
+                // online softmax
                 float group_scale[2][4], rescale[2];
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    // m_i <- max(m_{i-1}, x_i)
                     float group_max[4], new_max = row_max[r];
                     #pragma unroll
                     for (int group = G0; group < G1; ++group) {
@@ -321,8 +348,6 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                         group_max[group] = fmaxf(group_max[group], __shfl_xor_sync(0xffffffff, group_max[group], 1));
                         new_max = fmaxf(new_max, group_max[group]);
                     }
-
-                    // d'_i <- d'_{i-1} * e^{m_{i-1}−m_i} + e^{x_i−m_i}
                     new_max = fmaxf(new_max, __shfl_xor_sync(0xffffffff, new_max, 2));
                     rescale[r] = ex2((row_max[r] - new_max) * scale_log2);
                     row_max[r] = new_max;
@@ -335,8 +360,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                             score[n][r][c] = ex2(score[n][r][c] * scale_log2 - max_scaled);
                             row_sum[r] += score[n][r][c];
                         }
-                    // get the quantization scale; divide as __fdividef does, x * rcp.approx(gs): its guards are for a
-                    // divisor above 2^126 or denormal, and gs = 2^(... + log2(1/6)) <= 1/6 comes from ex2.approx.ftz
+                    // quantization scale; x * rcp.approx(gs) as __fdividef computes it for this range of gs
                     #pragma unroll
                     for (int group = G0; group < G1; ++group) {
                         group_scale[r][group] = ex2(group_max[group] * scale_log2 - max_scaled + FP4_SCALE_LOG2);
@@ -349,8 +373,6 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                                 score[4 * group + j][r][c] = score[4 * group + j][r][c] * inv;
                     }
                 }
-
-                // final online softmax step: O *= exp(old_max − new_max)
                 #pragma unroll
                 for (int n = 0; n < 16; ++n)
                     #pragma unroll
@@ -359,56 +381,46 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                         for (int c = 0; c < 2; ++c)
                             output[n][r][c] *= rescale[r];
 
-                // P is (almost) complete, now multiply with the V_tile
-                kittens::wait(s.semaphores()[V_FULL + stage], phase);
+                // P V, one V unit per selected half
                 #pragma unroll
-                for (int chunk = 0; chunk < 2; ++chunk) {
-                    if (!((HALVES >> chunk) & 1)) continue;
+                for (int j = 0; j < UNITS; ++j) {
+                    const int chunk = HALVES == 2 ? 1 : j; // the key half of unit j
+                    kittens::wait(s.semaphores()[sem(h, V_FULL, slot[j])], phase[j]);
                     uint32_t p_frag[4];
                     #pragma unroll
                     for (int reg = 0; reg < 4; ++reg) {
                         const int group = 2 * chunk + (reg >> 1), r = reg & 1;
-                        p_frag[reg] = pack_fp4x8(score[4 * group][r][0],
-                                                 score[4 * group][r][1],
-                                                 score[4 * group + 1][r][0],
-                                                 score[4 * group + 1][r][1],
-                                                 score[4 * group + 2][r][0],
-                                                 score[4 * group + 2][r][1],
-                                                 score[4 * group + 3][r][0],
-                                                 score[4 * group + 3][r][1]);
+                        p_frag[reg] = pack_fp4x8(score[4 * group][r][0], score[4 * group][r][1],
+                                                 score[4 * group + 1][r][0], score[4 * group + 1][r][1],
+                                                 score[4 * group + 2][r][0], score[4 * group + 2][r][1],
+                                                 score[4 * group + 3][r][0], score[4 * group + 3][r][1]);
                     }
                     // select, not group_scale[frag_col & 1]: a runtime index would put the array in local memory
                     const float s0 = (frag_col & 1) ? group_scale[1][2 * chunk] : group_scale[0][2 * chunk];
                     const float s1 = (frag_col & 1) ? group_scale[1][2 * chunk + 1] : group_scale[0][2 * chunk + 1];
-                    const uint32_t p_scale = p_scale_frag(s0, s1, frag_col);
-                    mma_row(output, p_frag, p_scale, vs, frag[chunk], sf_lane, chunk);
+                    pv_unit(output, p_frag, p_scale_frag(s0, s1, frag_col), v_base + slot[j] * UNIT, v_ldsm, sf_lane);
                 }
                 fence_reads_before_tma();
-                arrive_all(s.semaphores()[KV_EMPTY + stage]);
-                if (last_use) s.warp_finish_page(s.pid(2 * stage + 1), 1);
+                #pragma unroll
+                for (int j = 0; j < UNITS; ++j) arrive_all(s.semaphores()[sem(h, V_EMPTY, slot[j])]);
             };
 
-            // for every K block we're going to multiply by...
+            int u = 0; // units of this stream so far
             for (int i = 0; i < num_blocks; ++i) {
-                const int stage = i % KV_STAGES, phase = (i / KV_STAGES) & 1;
-                const int quarter_mask = next_quad, valid0 = next_valid0, valid1 = next_valid1;
+                const int quad = next_quad, valid0 = next_valid0, valid1 = next_valid1;
                 if (i + 1 < num_blocks) fetch(i + 1);
-                const int my_quarters = (quarter_mask >> (2 * row_half)) & 3;
-                const bool last_use = i >= num_blocks - KV_STAGES;
-                switch (my_quarters) {
-                case 1: visit.template operator()<1>(stage, phase, last_use, quarter_mask, valid0, valid1); break;
-                case 2: visit.template operator()<2>(stage, phase, last_use, quarter_mask, valid0, valid1); break;
-                case 3: visit.template operator()<3>(stage, phase, last_use, quarter_mask, valid0, valid1); break;
-                default: // nothing selected for these rows. Wait for K before arriving: K_FULL of block i completes only after
-                    // KV_EMPTY of block i - 2 did, so a warp that skips many blocks cannot arrive twice in one phase of
-                    // KV_EMPTY; V is not needed, the warps that use it wait for it before they arrive
-                    kittens::wait(s.semaphores()[K_FULL + stage], phase);
-                    arrive_all(s.semaphores()[KV_EMPTY + stage]);
-                    if (last_use) {
-                        s.warp_finish_page(s.pid(2 * stage), 1);
-                        s.warp_finish_page(s.pid(2 * stage + 1), 1);
-                    }
+                switch ((quad >> (2 * h)) & 3) {
+                case 1: visit.template operator()<1>(u, valid0, valid1); u += 1; break;
+                case 2: visit.template operator()<2>(u, valid0, valid1); u += 1; break;
+                case 3: visit.template operator()<3>(u, valid0, valid1); u += 2; break;
+                default: break; // nothing selected for this stream's rows
                 }
+            }
+            // the stream's pages go to the next instruction; with no unit they were never waited for, so wait here
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                if (u == 0) s.wait_page_ready(s.pid(2 * h + p));
+                s.warp_finish_page(s.pid(2 * h + p), 1);
             }
 
             // final calculation: O = O / row_sum
@@ -425,51 +437,17 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                         output[n][r][c] *= inv;
             }
 
-            // turn O from fp32 -> bf16 and write to smem
-            kittens::wait(s.semaphores()[Q_FREE], 0);
-            auto &out = *reinterpret_cast<kittens::st_bf<64, H3_HEAD_DIM> *>(q_page);
-            for (int half = 0; half < 2; ++half) {
-                if (half == 1) kittens::wait(s.semaphores()[OUT_EMPTY], 0);
-                if (row_half == half) {
-                    #pragma unroll
-                    for (int n = 0; n < 16; ++n)
-                        #pragma unroll
-                        for (int row8 = 0; row8 < 2; ++row8) {
-                            const int row = 16 * (warp % 4) + frag_row + 8 * row8, col = 8 * n + 2 * frag_col;
-                            *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(row, col))) =
-                                __floats2bfloat162_rn(output[n][row8][0], output[n][row8][1]);
-                        }
-                }
-                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[OUT_FULL]);
-            }
-        }
-    };
-
-    // 1 storer warp (similar to loader, only one thread)
-    struct storer {
-        template <typename globals>
-        static __device__ void run(const globals &g, megakernel::state<config> &s) {
-            const int out_pid = s.pid(INPUT_PAGES);
-            s.wait_page_ready(out_pid);
-            auto &out = *reinterpret_cast<kittens::st_bf<64, H3_HEAD_DIM> *>(s.pages[out_pid].data);
-            const int head = s.instruction()[1], q_block = s.instruction()[2];
-            // for both halves of O...
-            for (int half = 0; half < 2; ++half) {
-                kittens::wait(s.semaphores()[OUT_FULL], half);  // wait for consumers to write
-                if (kittens::laneid() == 0) {
-                    kittens::tma::store_async(g.attn_out, out, {0, head, 2 * q_block + half, 0});
-                    kittens::tma::store_async_read_wait();
-                }
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[OUT_EMPTY]);  // signal that its empty
-            }
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async_wait();
-                signal_done(g, s);
-            }
-            s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS);
+            // O to bf16, straight from registers to attn_out [heads, rows, 128]; rows 16 warp + frag_row, + 8
+            kittens::bf16 *out = g.attn_out.raw_ptr + ((size_t)head * g.attn_out.rows() + 128 * q_block + 16 * warp + frag_row) * H3_HEAD_DIM
+                                 + 2 * frag_col;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n)
+                #pragma unroll
+                for (int row8 = 0; row8 < 2; ++row8)
+                    *reinterpret_cast<kittens::bf16_2 *>(out + 8 * row8 * H3_HEAD_DIM + 8 * n) =
+                        __floats2bfloat162_rn(output[n][row8][0], output[n][row8][1]);
+            // the consumers' bar.sync orders every thread's stores before thread 0's release (as in GemmT)
+            consumers_signal_done(g, s);
         }
     };
 };

@@ -79,7 +79,7 @@ struct globals_t {
     using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [S, 2688]; 256-row tiles for GEMM weights
-    using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
+    using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>, kittens::sv_bf<128>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv); halves for ATTN_SPARSE's V
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
     using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
     using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
@@ -95,8 +95,10 @@ struct globals_t {
     using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
     using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
     using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
-    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups
-    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>>; // [H, 128, L/2] fp4 V transposed
+    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>,
+                                  kittens::st_fp8e4m3<64, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups; 64-key halves of K
+    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>,
+                                  kittens::st_fp8e4m3<H3_HEAD_DIM, 32>>; // [H, 128, L/2] fp4 V transposed; 64-key halves
     using attn_valid_t = kittens::gl<int, 1, 1, 1, -1>; // [2 * L/128] valid keys per 64-key half
     using attn_out_t = kittens::gl<kittens::bf16, 1, -1, -1, H3_HEAD_DIM, kittens::st_bf<64, H3_HEAD_DIM>>; // [H, L, 128]
 
