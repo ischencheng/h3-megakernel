@@ -2,7 +2,6 @@
 
 #pragma once
 #include "../h3.cuh"
-#include "../deps.cuh"
 
 struct DecAttnOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_DEC_ATTN;
@@ -40,7 +39,7 @@ struct DecAttnOp : megakernel::NoOp<config> {
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
             const int *ins = s.instruction();
-            dep_wait(g, ins);
+            wait_for_producers(g, s);
             const int b = ins[4] * g.dec_o.batch() + ins[1], h = ins[2], n = key_pages(g);
             const int qpid = s.pid(0);
             s.wait_page_ready(qpid);
@@ -158,7 +157,8 @@ struct DecAttnOp : megakernel::NoOp<config> {
             }
             __syncwarp();
             s.warp_finish_page(qpid, 1);
-            dep_signal(g, ins);
+            __threadfence(); // every consumer thread's global writes come before the release
+            consumers_signal_done(g, s);
         }
     };
 };

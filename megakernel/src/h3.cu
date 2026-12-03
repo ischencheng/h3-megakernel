@@ -8,6 +8,8 @@
 #include "ops/vsa_pool.cuh"
 #include "ops/attn_quant.cuh"
 #include "ops/vsa_select.cuh"
+#include "ops/attn_sparse.cuh"
+#include "ops/attn_gate.cuh"
 #include "ops/dec_rowquant.cuh"
 #include "ops/dec_gemm.cuh"
 #include "ops/dec_attn.cuh"
@@ -26,7 +28,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // name: python func name
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
-                                      AddOneOp, NormModQuantOp, GemmOp, VsaPoolOp, AttnQuantOp, VsaSelectOp,
+                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp,
                                       DecRowquantOp, DecGemmOp, DecAttnOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
@@ -42,9 +44,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::w_packed,
         &globals_t::w_scales,
         &globals_t::gemm_out,
+        &globals_t::q_norm_weight,
+        &globals_t::k_norm_weight,
+        &globals_t::rope_cos,
+        &globals_t::rope_sin,
+        &globals_t::o_packed,
+        &globals_t::o_scales,
+        &globals_t::w_out_packed,
+        &globals_t::w_out_scales,
+        &globals_t::w_fc1_packed,
+        &globals_t::w_fc1_scales,
+        &globals_t::ffn_packed,
+        &globals_t::ffn_scales,
+        &globals_t::w_fc2_packed,
+        &globals_t::w_fc2_scales,
+        &globals_t::barriers,
         &globals_t::q,
         &globals_t::k,
         &globals_t::v,
+        &globals_t::gate,
         &globals_t::q_pooled,
         &globals_t::k_pooled,
         &globals_t::v_pooled,
@@ -59,7 +77,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::q2k_num,
         &globals_t::q2k_quad,
         &globals_t::vsa_scores,
-        &globals_t::counters,
+        &globals_t::attn_q,
+        &globals_t::attn_q_scales,
+        &globals_t::attn_k,
+        &globals_t::attn_k_scales,
+        &globals_t::attn_vt,
+        &globals_t::attn_vt_scales,
+        &globals_t::kv_valid,
+        &globals_t::attn_out,
         &globals_t::dec_x,
         &globals_t::dec_norm,
         &globals_t::dec_o,

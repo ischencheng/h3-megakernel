@@ -90,6 +90,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
+            wait_for_producers(g, s);
             const int blk = s.instruction()[1], h0 = s.instruction()[2], nh = s.instruction()[3], bits = s.instruction()[4];
             const int n = num_chunks(s.instruction());
             for (int i = n; i < PAGES; ++i) { // pages no chunk uses
@@ -106,7 +107,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                 kittens::tma::expect(s.semaphores()[slot], chunk);
                 const int t = nth_tensor(bits, i / (2 * nh));
                 const auto &src = t == 0 ? g.q : (t == 1 ? g.k : g.v);
-                kittens::tma::load_async(chunk, src, {0, 0, 2 * blk + i % 2, h0 + i / 2 % nh}, s.semaphores()[slot]);
+                megakernel::tma::load_async(chunk, src, {0, 0, 2 * blk + i % 2, h0 + i / 2 % nh}, s.semaphores()[slot]);
             }
         }
     };
@@ -151,6 +152,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                         for (int e = 0; e < 16; ++e) x[j][e] = __bfloat162float(chunk[make_int2(16 * grp + e, d)]);
                     }
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[PAGES + slot]); // empty
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last chunk in this page
@@ -177,6 +179,7 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                     }
                 }
             }
+            consumers_signal_done(g, s);
         }
     };
 };

@@ -2,7 +2,6 @@
 
 #pragma once
 #include "../h3.cuh"
-#include "../deps.cuh"
 
 struct DecGemmOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_DEC_GEMM;
@@ -44,7 +43,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return;
             const int *ins = s.instruction();
-            dep_wait(g, ins);
+            wait_for_producers(g, s);
             const int n = steps(ins), m = ins[2], wtile = linear_row(ins) / TILE + ins[3];
             for (int i = 0; i < n; ++i) {
                 const int slot = i % PAGES, pid = s.pid(slot);
@@ -87,7 +86,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int *ins = s.instruction();
-            dep_wait_warp(g, ins);
+            consumers_wait_for_producers(g, s);
             const int warp = kittens::warpid(), lane = kittens::laneid(), wm = warp % 4, wn = warp / 4;
             const int n = steps(ins);
             int acc[2][8][4] = {};
@@ -117,7 +116,8 @@ struct DecGemmOp : megakernel::NoOp<config> {
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last k step in this page
             }
             epilogue(g, ins, acc, wm, wn, lane);
-            dep_signal(g, ins);
+            __threadfence(); // every consumer thread's global writes come before the release
+            consumers_signal_done(g, s);
         }
     };
 

@@ -22,8 +22,9 @@ class BaseGlobals:
     device: torch.device
 
     def __post_init__(self):
-        self.instructions: Tensor | None = None
-        self.timings: Tensor | None = None
+        # set by scheduler.tensorize_instructions
+        self.instructions: Tensor
+        self.timings: Tensor
 
     def sm_count(self) -> int:
         return torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -43,9 +44,25 @@ DUMMIES = {
     "w_packed": ((128, H // 2), torch.uint8),
     "w_scales": ((H // 64, 512), torch.uint8),
     "gemm_out": ((128, 128), torch.bfloat16),
+    "q_norm_weight": ((128,), torch.bfloat16),
+    "k_norm_weight": ((128,), torch.bfloat16),
+    "rope_cos": ((128, 96), torch.bfloat16),
+    "rope_sin": ((128, 96), torch.bfloat16),
+    "o_packed": ((128, 56 * 128 // 2), torch.uint8),
+    "o_scales": ((56 * 128 // 64, 512), torch.uint8),
+    "w_out_packed": ((128, 56 * 128 // 2), torch.uint8),
+    "w_out_scales": ((56 * 128 // 64, 512), torch.uint8),
+    "w_fc1_packed": ((128, H // 2), torch.uint8),
+    "w_fc1_scales": ((H // 64, 512), torch.uint8),
+    "ffn_packed": ((128, 14336 // 2), torch.uint8),
+    "ffn_scales": ((14336 // 64, 512), torch.uint8),
+    "w_fc2_packed": ((128, 14336 // 2), torch.uint8),
+    "w_fc2_scales": ((14336 // 64, 512), torch.uint8),
+    "barriers": ((1,), torch.int32),  # replaced by scheduler.tensorize_instructions
     "q": ((64, 56 * 128), torch.bfloat16),
     "k": ((64, 56 * 128), torch.bfloat16),
     "v": ((64, 56 * 128), torch.bfloat16),
+    "gate": ((64, 56 * 128), torch.bfloat16),
     "q_pooled": ((56, 1, 128), torch.float32),
     "k_pooled": ((56, 1, 128), torch.float32),
     "v_pooled": ((56, 1, 128), torch.float32),
@@ -60,7 +77,14 @@ DUMMIES = {
     "q2k_num": ((56, 1), torch.int32),
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
-    "counters": ((1,), torch.int32),
+    "attn_q": ((1, 128, 64), torch.uint8),
+    "attn_q_scales": ((2, 512), torch.uint8),
+    "attn_k": ((1, 128, 64), torch.uint8),
+    "attn_k_scales": ((2, 512), torch.uint8),
+    "attn_vt": ((1, 128, 64), torch.uint8),
+    "attn_vt_scales": ((2, 512), torch.uint8),
+    "kv_valid": ((2,), torch.int32),
+    "attn_out": ((1, 128, 128), torch.bfloat16),
     "dec_x": ((128, 2048), torch.float32),
     "dec_norm": ((2, 2048), torch.float32),
     "dec_o": ((1, 128, 32, 64), torch.float16),
@@ -95,9 +119,25 @@ class H3Globals(BaseGlobals):
     w_packed: Tensor | None = None
     w_scales: Tensor | None = None
     gemm_out: Tensor | None = None
+    q_norm_weight: Tensor | None = None
+    k_norm_weight: Tensor | None = None
+    rope_cos: Tensor | None = None
+    rope_sin: Tensor | None = None
+    o_packed: Tensor | None = None
+    o_scales: Tensor | None = None
+    w_out_packed: Tensor | None = None
+    w_out_scales: Tensor | None = None
+    w_fc1_packed: Tensor | None = None
+    w_fc1_scales: Tensor | None = None
+    ffn_packed: Tensor | None = None
+    ffn_scales: Tensor | None = None
+    w_fc2_packed: Tensor | None = None
+    w_fc2_scales: Tensor | None = None
+    barriers: Tensor | None = None
     q: Tensor | None = None
     k: Tensor | None = None
     v: Tensor | None = None
+    gate: Tensor | None = None
     q_pooled: Tensor | None = None
     k_pooled: Tensor | None = None
     v_pooled: Tensor | None = None
@@ -112,7 +152,14 @@ class H3Globals(BaseGlobals):
     q2k_num: Tensor | None = None
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
-    counters: Tensor | None = None
+    attn_q: Tensor | None = None
+    attn_q_scales: Tensor | None = None
+    attn_k: Tensor | None = None
+    attn_k_scales: Tensor | None = None
+    attn_vt: Tensor | None = None
+    attn_vt_scales: Tensor | None = None
+    kv_valid: Tensor | None = None
+    attn_out: Tensor | None = None
     dec_x: Tensor | None = None
     dec_norm: Tensor | None = None
     dec_o: Tensor | None = None
@@ -139,28 +186,23 @@ class H3Globals(BaseGlobals):
                 setattr(self, name, torch.zeros(shape, dtype=dtype, device=self.device))
 
     def args(self) -> list[Tensor]:
-        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier"""
+        """mk.h3 arguments in globals_t order; uint8 scales go in as bf16, the sv_bf<256> carrier
+        Call it for every launch: it also resets the barrier counts"""
+        self.barriers.zero_()
         tensors = [getattr(self, name) for name in DUMMIES]
         tensors = [t.view(torch.bfloat16) if name.endswith("scales") else t for name, t in zip(DUMMIES, tensors)]
         return [self.instructions, self.timings, *tensors]
 
 
-DEP_WAIT, DEP_SIGNALS = 26, 4  # must match megakernel/src/h3.cuh
-
-
+@dataclass
 class Instruction:
-    wait = (0, 0)  # (counter, count) to reach before running, count 0 for no wait
-    signal = ()    # counters to add one to when done
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
+    signal = None  # slot this instruction increments when it is done, or a list of two slots
+    wait = None    # slot it waits on, until every instruction that signals it is done
 
     @classmethod
     def opcode(cls) -> int:
         raise NotImplementedError
-
-    def deps(self, wait=(0, 0), signal=()):
-        # cross-sm dependencies in globs.counters, see megakernel/src/deps.cuh
-        assert len(signal) <= DEP_SIGNALS
-        self.wait, self.signal = tuple(wait), tuple(signal)
-        return self
 
     @classmethod
     def tags(cls) -> dict[str, Any]:
@@ -185,10 +227,6 @@ class Instruction:
                 words.append(0)
             else:
                 raise ValueError(f"Unsupported field type: {attr}")
-        if self.wait[1] or self.signal:  # words 26-31, see h3.cuh
-            assert len(words) <= DEP_WAIT
-            words += [0] * (DEP_WAIT - len(words)) + list(self.wait)
-            words += [c + 1 for c in self.signal] + [0] * (DEP_SIGNALS - len(self.signal))
         return words
 
 
@@ -238,6 +276,7 @@ class NormModQuant(Instruction):
     shift_off: int       # s.instruction()[2]: column offset of shift in an adaln_table row
     scale_off: int       # s.instruction()[3]: column offset of scale in an adaln_table row
     global_sf_bits: int  # s.instruction()[4]: float32 bits of global_sf, e.g. struct.unpack("i", struct.pack("f", gsf))[0]
+    norm: int = 0        # s.instruction()[5]: row of norm_weight_vec, 0 = norm1, 1 = norm2
 
     @classmethod
     def opcode(cls) -> int:
@@ -272,6 +311,59 @@ class Gemm(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmQkv(Gemm):
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_QKV
+
+
+OPCODE_GEMM_OUT = 10  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmOut(Gemm):
+    """GemmOutOp: C = o @ W_out.T (K = 7168), epilogue x += gate[index[row]] * C in place"""
+
+    gate_off: int  # s.instruction()[4]: column of the gate in an adaln_table row (gate_msa = 2H, gate_mlp = 5H)
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_OUT
+
+
+OPCODE_GEMM_FC1 = 11  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmFc1(Gemm):
+    """GemmFc1Op: C = y @ W_fc1.T for 64 value | 64 gate rows of the repacked W_fc1,
+    epilogue value * silu(gate) -> NVFP4 chunk col_tile of ffn_packed / ffn_scales"""
+
+    gsf_bits: int  # s.instruction()[4]: float32 bits of the fc_out input global scale
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_FC1
+
+
+OPCODE_GEMM_FC2 = 12  # must match megakernel/src/h3.cuh
+
+
+@dataclass
+class GemmFc2(GemmOut):
+    """GemmFc2Op: C = ffn @ W_fc2.T (K = 14336), epilogue x += gate_mlp[index[row]] * C in place (gate_off = 5H)"""
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_GEMM_FC2
 
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh
@@ -360,7 +452,53 @@ class VsaSelect(Instruction):
         return 1.0
 
 
-OPCODE_DEC_ROWQUANT = 8  # must match megakernel/src/h3.cuh
+OPCODE_ATTN_SPARSE = 8  # must match megakernel/src/h3.cuh
+
+
+# AttnSparseOp in ops/attn_sparse.cuh: one 128-row query block of one head over its KV block list (FP4, SageAttention3 numerics)
+@dataclass
+class AttnSparse(Instruction):
+    head: int             # s.instruction()[1]
+    q_block: int          # s.instruction()[2]
+    scale_log2_bits: int  # s.instruction()[3]: float32 bits of softmax_scale * log2(e)
+    num_blocks: int       # s.instruction()[4]: schedule cost only; the kernel reads q2k_num
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_SPARSE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return float(self.num_blocks)
+
+
+OPCODE_ATTN_GATE = 13  # must match megakernel/src/h3.cuh
+
+
+# AttnGateOp in ops/attn_gate.cuh: attn_out + gate * coarse branch of one 128-row block of one head, NVFP4 into o_packed / o_scales
+# needs v_pooled (VsaPool with VSA_V) and vsa_scores (VsaSelect with SCORES)
+@dataclass
+class AttnGate(Instruction):
+    block: int     # s.instruction()[1]
+    head: int      # s.instruction()[2]
+    gsf_bits: int  # s.instruction()[3]: float32 bits of the to_out input global scale
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_ATTN_GATE
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 1.0
+
+
+OPCODE_DEC_ROWQUANT = 14  # must match megakernel/src/h3.cuh
 DEC_X_NORM1, DEC_O, DEC_X_NORM2, DEC_H = range(4)  # rowquant sources
 
 
@@ -385,7 +523,7 @@ class DecRowquant(Instruction):
         return self.rows * (4 if self.source == DEC_H else 1)
 
 
-OPCODE_DEC_GEMM = 9  # must match megakernel/src/h3.cuh
+OPCODE_DEC_GEMM = 15  # must match megakernel/src/h3.cuh
 DEC_QKV, DEC_OUT, DEC_W1, DEC_W2 = range(4)  # decoder linears
 DEC_BLOCKS, DEC_W_ROWS = 26, 4 * 2048 + 2 * 8192
 
@@ -412,7 +550,7 @@ class DecGemm(Instruction):
         return 4 if self.linear == DEC_W2 else 1
 
 
-OPCODE_DEC_ATTN = 10  # must match megakernel/src/h3.cuh
+OPCODE_DEC_ATTN = 16  # must match megakernel/src/h3.cuh
 
 
 # DecAttnOp in ops/dec_attn.cuh: 128 query rows of one head of a tile against all of the tile's keys

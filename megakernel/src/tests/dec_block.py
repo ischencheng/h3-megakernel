@@ -13,7 +13,7 @@ ROOT = SRC.parents[1]
 sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "stages" / "video_decoder")]
 
 import fused_block
-from decoder import decoder_schedule
+from decoder import decoder_schedule, deps
 from instructions import DEC_BLOCKS, DEC_W_ROWS, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 from build import build
@@ -83,25 +83,23 @@ def main():
     angle = torch.rand(ROWS, 24, device=dev) * 6.28  # rope angles shared by every run
     one = buffers(dev, x0, angle)
     globs = H3Globals(device=dev, **w, **one)
-    schedule, counters = decoder_schedule(globs, TILES, TOKENS, BLOCKS, *eps)
-    globs.counters = torch.zeros(counters, dtype=torch.int32, device=dev)
+    schedule = decoder_schedule(globs, TILES, TOKENS, BLOCKS, *eps)
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule))
 
     def chained():
         one["dec_x"].copy_(x0)
-        globs.counters.zero_()
         mk.h3(*globs.args())
     chained()
     torch.cuda.synchronize()
 
-    # the same instructions without counters, one launch per step
+    # the same instructions without waits, one launch per step
     split = buffers(dev, x0, angle)
     steps = []
-    nodes = decoder_schedule(H3Globals(device=dev), TILES, TOKENS, BLOCKS, *eps)[0].dag_nodes
+    nodes = decoder_schedule(H3Globals(device=dev), TILES, TOKENS, BLOCKS, *eps).dag_nodes
     step_of = lambda n: (type(n.instruction).__name__, getattr(n.instruction, "linear", getattr(n.instruction, "source", 0)))
     for _, group in groupby(nodes, key=step_of):
         g = H3Globals(device=dev, **w, **split)
-        step = [DAG_Node(n.instruction.deps(), []) for n in group]
+        step = [DAG_Node(deps(n.instruction), []) for n in group]
         tensorize_instructions(g, assign_to_sms("rr", schedule=Schedule(g, step, DAG_Node(NoOp(), []))))
         steps.append(g)
 

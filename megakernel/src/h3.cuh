@@ -18,15 +18,15 @@ using config = megakernel::default_config;
 #define OPCODE_VSA_POOL 5
 #define OPCODE_ATTN_QUANT 6
 #define OPCODE_VSA_SELECT 7
-#define OPCODE_DEC_ROWQUANT 8
-#define OPCODE_DEC_GEMM 9
-#define OPCODE_DEC_ATTN 10
-
-// instruction words 26-31 hold the cross-sm dependencies, see deps.cuh
-#define DEP_WAIT 26 // counter to wait on
-#define DEP_COUNT 27 // count it must reach, 0 for no wait
-#define DEP_SIGNAL 28 // counters to add one to when done, stored + 1, 0 for none
-#define DEP_SIGNALS 4
+#define OPCODE_ATTN_SPARSE 8
+#define OPCODE_GEMM_QKV 9 // GEMM + QK-norm + RoPE epilogue
+#define OPCODE_GEMM_OUT 10 // GEMM + gated residual epilogue
+#define OPCODE_GEMM_FC1 11 // GEMM + SwiGLU + NVFP4 quantize epilogue
+#define OPCODE_GEMM_FC2 12 // GEMM + gated residual epilogue, as GEMM_OUT
+#define OPCODE_ATTN_GATE 13 // attn_out + gate * coarse branch, NVFP4 quantized for GEMM_OUT
+#define OPCODE_DEC_ROWQUANT 14 // video decoder: RMSNorm, Hadamard rotation and INT8 quantize of rows
+#define OPCODE_DEC_GEMM 15 // video decoder: INT8 GEMM with its epilogues
+#define OPCODE_DEC_ATTN 16 // video decoder: attention of one tile
 
 // constants for h3 architecture
 
@@ -45,6 +45,7 @@ using config = megakernel::default_config;
 #define H3_HEAD_DIM 128
 #define H3_NUM_ATTENTION_HEADS 56
 #define H3_ATTN_DIM (H3_NUM_ATTENTION_HEADS * H3_HEAD_DIM) // 7168, width of q, k and v
+#define H3_ROPE_DIM 96 // RoPE rotates the first 96 of 128 head channels (2 * 3 * rope_freq_dim)
 #define VSA_TILE 64 // tokens per sparse attention tile
 #define H3_NUM_MODALITIES 3
 #define H3_TEXT_EMBED_DIM 5120
@@ -73,13 +74,18 @@ struct globals_t {
     // needs to be passed in construction
     using test_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [rows, 5376]
 
-    using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>>; // [S, 5376], hidden dim for DiT
-    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HIDDEN_DIM>; // [5376] shape
+    using hidden_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM, kittens::st_bf<128, 64>, kittens::st_bf<64, 128>>; // [S, 5376], hidden dim for DiT; 64x128 = GEMM_OUT store
+    using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [norms, 5376] shape
     using adaln_table_t = kittens::gl<kittens::bf16, 1, 1, -1, -1>; // [unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
     using packed_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [S, 2688]
     using scales_t = kittens::gl<kittens::bf16, 1, 1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
+    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
+    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
+    using barriers_t = kittens::gl<int, 1, 1, 1, -1>; // [slots] finished-instruction counts
+    using head_vec_t = kittens::gl<kittens::bf16, 1, 1, 1, H3_HEAD_DIM>; // [128] per-head RMSNorm weight
+    using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
 
     using qkv_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ATTN_DIM, kittens::st_bf<VSA_TILE, H3_HEAD_DIM>>; // [rows, 7168] in tile order
     using pooled_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, H3_HEAD_DIM>; // [56, tiles, 128]
@@ -89,7 +95,10 @@ struct globals_t {
     using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
     using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
     using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
-    using counters_t = kittens::gl<int, 1, 1, 1, -1>; // [counters]
+    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups
+    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>>; // [H, 128, L/2] fp4 V transposed
+    using attn_valid_t = kittens::gl<int, 1, 1, 1, -1>; // [2 * L/128] valid keys per 64-key half
+    using attn_out_t = kittens::gl<kittens::bf16, 1, -1, -1, H3_HEAD_DIM, kittens::st_bf<64, H3_HEAD_DIM>>; // [H, L, 128]
 
     using dec_rows_t = kittens::gl<float, 1, 1, -1, DEC_HIDDEN>; // [rows, 2048] fp32 residual stream
     using dec_table_t = kittens::gl<float, 1, 1, -1, -1>; // [entries, columns]
@@ -111,16 +120,30 @@ struct globals_t {
     test_t output_weights; // DO NOT USE
 
     hidden_t x; // hidden weights of Dit
-    hidden_col_t norm_weight_vec; // weights per dim for RMS norm
+    hidden_col_t norm_weight_vec; // weights per dim for RMS norm, row 0 = norm1, row 1 = norm2
     adaln_table_t adaln_table; // AdaLN modulation table, one row per unique timestep
     token_index_t adaln_index; // table row for each token
     packed_t packed; // output for norm mod quant op
     scales_t scales; // output for norm mod quant op
-    packed_t w_packed; // W_qkv fp4 info
+    packed_t w_packed; // W_qkv fp4 info, q, k, v, gate rows stacked
     scales_t w_scales; // W_qkv scale factors for dequantization
     gemm_out_t gemm_out; // GEMM output
+    head_vec_t q_norm_weight, k_norm_weight; // norm_q / norm_k weights for the QKV epilogue
+    rope_t rope_cos, rope_sin;
+    packed_attn_t o_packed; // fp4 attention output, the to_out input [S, 7168]
+    scales_t o_scales;
+    packed_attn_t w_out_packed; // W_out fp4 [5376, 7168]
+    scales_t w_out_scales;
+    packed_t w_fc1_packed; // W_fc1 fp4 [2 * 14336, 5376], rows repacked so each 128-row tile is 64 value | 64 gate
+    scales_t w_fc1_scales;
+    packed_ffn_t ffn_packed; // fp4 SwiGLU output, the fc_out input [S, 14336]
+    scales_t ffn_scales;
+    packed_ffn_t w_fc2_packed; // W_fc2 fp4 [5376, 14336]
+    scales_t w_fc2_scales;
+    barriers_t barriers; // cross-SM dependencies, wait_for_producers and signal_done helpers defined below
 
     qkv_t q, k, v; // attention inputs after qk norm and rope, pad rows zero
+    qkv_t gate; // W_gate * x (combines the coarse attention)
     pooled_t q_pooled, k_pooled, v_pooled; // mean of each tile
     tile_sizes_t tile_sizes;
     fp4_rows_t q_fp4, q_sf, k_fp4, k_sf; // [56, tokens, 64] e2m1 pairs, [56, tokens, 8] e4m3 scales
@@ -129,7 +152,15 @@ struct globals_t {
     counts_t q2k_num;
     fp4_rows_t q2k_quad; // which 64x64 quarters of each listed block, bits 1 2 4 8
     scores_t vsa_scores; // pooled q . k / sqrt(128), for the gate branch
-    counters_t counters; // dependency counters, zeroed before each launch
+    
+    attn_qk_t attn_q; // sparse attention inputs, SageAttention3 FP4 layouts (attn_qat_infer/api.py)
+    scales_t attn_q_scales; // e4m3 per 16, 512 B per 64 rows
+    attn_qk_t attn_k;
+    scales_t attn_k_scales;
+    attn_vt_t attn_vt;
+    scales_t attn_vt_scales;
+    attn_valid_t kv_valid;
+    attn_out_t attn_out; // bf16 attention output
 
     dec_rows_t dec_x; // decoder residual stream, updated in place
     dec_table_t dec_norm; // [2 x blocks, 2048] norm1 and norm2 weights
@@ -152,3 +183,71 @@ struct globals_t {
     dim3 block() { return dim3(config::NUM_THREADS); }
     int dynamic_shared_memory() { return config::DYNAMIC_SHARED_MEMORY; }
 };
+
+
+// Call after reading a shared-memory page with normal loads and before giving it back 
+__device__ inline void fence_reads_before_tma() {
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+
+/* these helpers are for enforcing cross SM dependencies in the DAG set up by the python compiler */
+// g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
+// picks the slots and writes them into the last three instruction words
+
+#define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
+#define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
+#define WAIT_SLOT_WORD 30
+#define WAIT_COUNT_WORD 31 // 0 = no wait
+
+// called in loader and uses one thread. Needs to spin before producers are done
+template <typename globals>
+__device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int count = s.instruction()[WAIT_COUNT_WORD];
+    if (count == 0) return;
+    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
+    int done;
+    s.record(megakernel::TEVENT_AT_GMEM_WAIT);
+    while (true) {
+        asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
+        if (done >= count) break;
+        __nanosleep(64);
+    }
+    s.record(megakernel::TEVENT_DONE_GMEM_WAIT);
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
+}
+
+// for ops whose consumers read global memory themselves: each consumer warp calls it before its first read
+template <typename globals>
+__device__ inline void consumers_wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int count = s.instruction()[WAIT_COUNT_WORD];
+    if (count == 0) return;
+    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
+    int done;
+    if (kittens::laneid() == 0) {
+        while (true) {
+            asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
+            if (done >= count) break;
+            __nanosleep(64);
+        }
+        asm volatile("fence.proxy.async.global;\n" ::: "memory");
+    }
+    __syncwarp();
+    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory"); // every lane acquires
+}
+
+// call in storer with one thread, increment the count of this instruction's slots
+template <typename globals>
+__device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
+    const int slot = s.instruction()[SIGNAL_SLOT_WORD], slot2 = s.instruction()[SIGNAL_SLOT2_WORD];
+    if (slot == 0) return;
+    asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
+    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(g.barriers.raw_ptr + slot) : "memory");
+    if (slot2) asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(g.barriers.raw_ptr + slot2) : "memory");
+}
+
+// for ops whose consumers write global memory themselves: every consumer warp calls it after its last write
+template <typename globals>
+__device__ inline void consumers_signal_done(const globals &g, megakernel::state<config> &s) {
+    kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
+    if (threadIdx.x == 0) signal_done(g, s);
+}

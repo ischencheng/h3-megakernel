@@ -2,10 +2,13 @@
 	path = third_party/HuggingArch
 	url = https://github.com/ischencheng/HuggingArch.git
 	branch = feat/minimax-h3-diffusion-pipeline
+	ignore = dirty
 [submodule "FastVideo"]
 	path = FastVideo
 	url = https://github.com/nshejwalkar/FastVideo.git
 	branch = h3-megakernel
+	ignore = dirty
 [submodule "ThunderKittens"]
 	path = ThunderKittens
 	url = https://github.com/HazyResearch/ThunderKittens.git
+	ignore = dirty

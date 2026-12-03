@@ -2,7 +2,6 @@
 
 #pragma once
 #include "../h3.cuh"
-#include "../deps.cuh"
 
 struct DecRowquantOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_DEC_ROWQUANT;
@@ -164,7 +163,7 @@ struct DecRowquantOp : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int *ins = s.instruction();
-            dep_wait_warp(g, ins);
+            consumers_wait_for_producers(g, s);
             const int wg = kittens::warpid() / 4, src = ins[3], block = ins[4];
             const int total = src == O ? g.dec_o.batch() * g.dec_o.depth() : src == H ? g.dec_h.rows() : g.dec_x.rows();
             const int end = min(ins[1] + ins[2], total);
@@ -186,7 +185,8 @@ struct DecRowquantOp : megakernel::NoOp<config> {
                                                          eps, a + at, g.dec_s.raw_ptr + r, end - r, red, wg);
                 }
             }
-            dep_signal(g, ins);
+            __threadfence(); // every consumer thread's global writes come before the release
+            consumers_signal_done(g, s);
         }
     };
 };

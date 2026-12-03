@@ -1,4 +1,3 @@
-import sys
 import modal
 from datetime import datetime
 from pathlib import Path
@@ -40,7 +39,7 @@ def test(ncu: bool = False):
     r = subprocess.run(cmd, capture_output=True, text=True)
     print(r.stdout)
     print(r.stderr, file=sys.stderr)
-    report = open("/tmp/gemm_qkv.ncu-rep", "rb").read() if os.path.exists("/tmp/gemm_qkv.ncu-rep") else None
+    report = Path("/tmp/gemm_qkv.ncu-rep").read_bytes() if os.path.exists("/tmp/gemm_qkv.ncu-rep") else None
     return r.stdout + r.stderr, r.returncode, report
 
 
@@ -49,7 +48,7 @@ def main(ncu: bool = False):
     output, code, report = test.remote(ncu)
     results = ROOT / "megakernel" / "results"
     results.mkdir(exist_ok=True)
-    out_file = results / f"gemm_qkv_{datetime.now():%Y%m%d_%H%M%S}.txt" 
+    out_file = results / f"gemm_qkv_{datetime.now():%Y%m%d_%H%M%S}.txt"
     out_file.write_text(output)
     if report:
         out_file.with_suffix(".ncu-rep").write_bytes(report)  # open with Nsight Compute (ncu-ui)

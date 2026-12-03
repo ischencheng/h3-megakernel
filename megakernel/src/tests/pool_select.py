@@ -12,17 +12,18 @@ sys.path.insert(0, str(SRC))
 sys.path.insert(0, str(SRC / "tests"))
 
 from instructions import VSA_K, VSA_Q, H3Globals, NoOp, VsaPool, VsaSelect
+from decoder import deps
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 from vsa_select import HEAD_DIM, HEADS, TILE, VIDEO, build, gpu_ms, lists_to_mask, near_ties
 
-GROUP = 8  # heads per pool instruction, one counter per group
+GROUP = 8  # heads per pool instruction, one barrier slot per group
 
 
 def make_schedule(globs, tiles, blocks, flags, prefix, spans, chained):
-    # pools signal their head group's counter; a select waits for every tile of its group when chained
-    pools = [[DAG_Node(VsaPool(t, h, GROUP, VSA_Q | VSA_K).deps(signal=(h // GROUP,) if chained else ()), [])
+    # pools signal their head group's slot; a select waits for every tile of its group when chained
+    pools = [[DAG_Node(deps(VsaPool(t, h, GROUP, VSA_Q | VSA_K), signal=("pool", h // GROUP) if chained else None), [])
               for t in range(tiles)] for h in range(0, HEADS, GROUP)]
-    selects = [DAG_Node(VsaSelect(h, b, flags, prefix, spans).deps(wait=(h // GROUP, tiles) if chained else (0, 0)),
+    selects = [DAG_Node(deps(VsaSelect(h, b, flags, prefix, spans), wait=("pool", h // GROUP) if chained else None),
                         pools[h // GROUP] if chained else [])
                for h in range(HEADS) for b in range(0, blocks, 8)]
     nodes = [n for group in pools for n in group] + selects
@@ -31,8 +32,7 @@ def make_schedule(globs, tiles, blocks, flags, prefix, spans, chained):
 
 def launcher(mk, globs):
     def launch():
-        globs.counters.zero_()
-        mk.h3(*globs.args())
+        mk.h3(*globs.args())  # args() zeroes the barriers
     return launch
 
 
@@ -56,7 +56,6 @@ def main():
             "q2k_idx": torch.full((HEADS, blocks, blocks), -1, dtype=torch.int32, device="cuda"),
             "q2k_num": torch.full((HEADS, blocks), -1, dtype=torch.int32, device="cuda"),
             "q2k_quad": torch.full((HEADS, blocks, blocks), 255, dtype=torch.uint8, device="cuda"),
-            "counters": torch.zeros(HEADS // GROUP, dtype=torch.int32, device="cuda"),
         }
 
     # one launch: pools then selects, each sm runs its share in that order
@@ -68,7 +67,7 @@ def main():
     chained()
     torch.cuda.synchronize()
 
-    # two launches of the same instructions without counters
+    # two launches of the same instructions without waits
     two = buffers()
     launches = []
     for part in ("pool", "select"):
@@ -108,7 +107,7 @@ def main():
           f"tiles_differ={differ}{' (near ties)' if differ and ties else ''}  same_as_two_launches={match}  "
           f"{'PASS' if ok else 'FAIL'}")
 
-    print("\ntime per call (ms), both include zeroing the counters")
+    print("\ntime per call (ms), both include zeroing the barriers")
     print(f"{'one launch':>12}  {gpu_ms(chained):.3f}")
     print(f"{'two launches':>12}  {gpu_ms(split):.3f}")
     if not ok:

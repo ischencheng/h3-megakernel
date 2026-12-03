@@ -58,8 +58,7 @@ class Decoder:
                               dec_s=torch.empty(rows, device=dev),
                               dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
                               dec_s_ffn=torch.empty(rows, device=dev))
-            schedule, counters = decoder_schedule(globs, tiles, tokens, DEC_BLOCKS, *self.eps)
-            globs.counters = torch.zeros(counters, dtype=torch.int32, device=dev)
+            schedule = decoder_schedule(globs, tiles, tokens, DEC_BLOCKS, *self.eps)
             tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule))
             self.runs[tiles, tokens] = globs
         return self.runs[tiles, tokens]
@@ -72,6 +71,5 @@ class Decoder:
         rows = tiles * tokens
         globs.dec_x = x.view(rows, H)
         globs.dec_cos, globs.dec_sin = (t.reshape(rows, fused_block.ROTARY).float().contiguous() for t in rotary_emb)
-        globs.counters.zero_()
-        ext().h3(*globs.args(), stream=torch.cuda.current_stream())  # torch's stream, not the legacy default one
+        ext().h3(*globs.args(), stream=torch.cuda.current_stream())  # args() zeroes the barriers  # torch's stream, not the legacy default one
         return x
