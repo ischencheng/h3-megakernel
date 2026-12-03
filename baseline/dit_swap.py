@@ -1,6 +1,7 @@
 # runs the 50 dit blocks of each denoising step in one launch of the h3 megakernel (megakernel/src/dit_block.py)
 # fastvideo still loops over its blocks: the first one launches all 50, the other 49 pass its output through
 import functools
+import os
 import sys
 import time
 from pathlib import Path
@@ -44,6 +45,7 @@ class DitSwap:
         self.blocks = self.g = self.key = None
         self.build_s = 0.0
         self.check_on, self.checked, self.checks, self.check_s = check, set(), [], 0.0
+        self.profile_on = os.environ.get("H3MK_PROFILE_BLOCK") == "1"  # fastvideo_capacity.py --profile-block
         self.set_arm("fastvideo")
         swap = self
 
@@ -99,6 +101,9 @@ class DitSwap:
             return _BLOCK(module, x, temb, adaln_indices, rotary_emb, seq_len)
         if not first:
             return x
+        if self.profile_on and len(self.events) == 1:  # the second step
+            self.profile_on = False
+            self.profile(meta, module, x, temb, adaln_indices, rotary_emb, seq_len)
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         start.record()
         out = self.launch(meta, x, temb, adaln_indices, rotary_emb)
@@ -109,17 +114,50 @@ class DitSwap:
             self.check(meta, out, x, temb, adaln_indices, rotary_emb, seq_len)
         return out
 
-    def launch(self, meta, x, temb, adaln_indices, rotary_emb, layers=None):
+    def launch(self, meta, x, temb, adaln_indices, rotary_emb, layers=None, timings=None):
         for name, t in self.inputs(meta, x, temb, adaln_indices, rotary_emb).items():
             setattr(self.g, name, t)
         if layers is not None:  # the first layers only: every layer's instructions are the same length per SM
             full = self.g.instructions, self.g.timings
             n = full[0].shape[1] // len(self.blocks) * layers
-            self.g.instructions, self.g.timings = full[0][:, :n].contiguous(), full[1][:, :n].contiguous()
+            self.g.instructions = full[0][:, :n].contiguous()
+            self.g.timings = full[1][:, :n].contiguous() if timings is None else timings
         self.mk.h3(*self.g.args(), stream=torch.cuda.current_stream())
         if layers is not None:
             self.g.instructions, self.g.timings = full
         return self.g.x.index_select(0, meta.untile_combined_index)[None].to(x.dtype)  # back to packed order, without the pads
+
+    # block 0 both ways on this step's input, for the bubbles figure (megakernel/src/tests/plot_bubbles.py):
+    # FastVideo's kernels inside cudaProfilerStart / Stop for nsys or ncu, and the megakernel's per-SM timings
+    @torch.no_grad()
+    def profile(self, meta, module, x, temb, adaln_indices, rotary_emb, seq_len):
+        fastvideo = lambda: _BLOCK(module, x, temb, adaln_indices, rotary_emb, seq_len)
+        torch.cuda.synchronize()
+        torch.cuda.cudart().cudaProfilerStart()
+        fastvideo()
+        torch.cuda.synchronize()
+        torch.cuda.cudart().cudaProfilerStop()
+
+        sms, per_layer = self.g.instructions.shape[0], self.g.instructions.shape[1] // len(self.blocks)
+        timings = torch.zeros(sms, per_layer, self.g.timings.shape[-1], dtype=torch.int32, device=x.device)
+        ms = {}
+        for name, run in (("fastvideo", fastvideo),
+                          ("megakernel", lambda: self.launch(meta, x, temb, adaln_indices, rotary_emb, 1, timings))):
+            for _ in range(3):  # the last one is kept
+                timings.zero_()
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                start.record()
+                run()
+                end.record()
+                torch.cuda.synchronize()
+                ms[name] = start.elapsed_time(end)
+        # cycles since each SM's start (megakernel/include/util.cuh): consumer warp w 11 + 2w / 12 + 2w, inputs ready 45
+        t, ins = timings.cpu(), self.g.instructions[:, :per_layer].cpu()
+        out = Path(os.environ.get("OUT_DIR", "out")) / "megakernel_block0.pt"
+        torch.save({"opcode": ins[..., 0], "word5": ins[..., 5], "start": t[..., 11:27:2].amin(-1),
+                    "end": t[..., 12:28:2].amax(-1), "ready": t[..., 45], "megakernel_ms": ms["megakernel"],
+                    "fastvideo_ms": ms["fastvideo"]}, out)
+        print(f"profiled block 0: fastvideo {ms['fastvideo']:.2f} ms, megakernel {ms['megakernel']:.2f} ms, {out}", flush=True)
 
     # ours against FastVideo's blocks on the same input, next to FastVideo against itself on a 1-ulp nudged input
     @torch.no_grad()

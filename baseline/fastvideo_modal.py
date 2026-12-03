@@ -93,8 +93,12 @@ def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str 
             print(line, end="", flush=True)
         proc.wait()
     if nsys and (out / "request.nsys-rep").exists():
-        subprocess.run([_tool("nsys"), "stats", "--report", "nvtx_gpu_proj_sum,cuda_gpu_kern_sum", "--format", "csv",
+        subprocess.run([_tool("nsys"), "stats", "--report", "nvtx_gpu_proj_sum,cuda_gpu_kern_sum,cuda_gpu_trace", "--format", "csv",
                         "--output", str(out / "request"), str(out / "request.nsys-rep")])
+    if ncu and (out / "kernels.ncu-rep").exists():  # every metric, with per-SM values where a metric has them
+        with open(out / "kernels.csv", "w") as f:
+            subprocess.run([_tool("ncu"), "--import", str(out / "kernels.ncu-rep"), "--page", "raw", "--csv",
+                            "--print-metric-instances", "values"], stdout=f)
     stop.set()
     (out / "returncode").write_text(str(proc.returncode))
     volume.commit()
