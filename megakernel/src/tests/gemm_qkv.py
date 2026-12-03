@@ -9,7 +9,7 @@ import torch
 from flashinfer import fp4_quantize, mm_fp4
 
 from norm1 import build, gpu_ms, print_timings  
-from instructions import Gemm, H3Globals, NoOp
+from instructions import GEMM_BN, Gemm, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 H, N = 5376, 3 * 56 * 128  # K = hidden, N = Q + K + V at 56 heads x 128 (minimax_h3.py to_q/to_k/to_v)
@@ -32,10 +32,10 @@ def run(mk, rows):
     globs = H3Globals(device=y.device, packed=a_fp4.view(torch.uint8), scales=a_sf.view(torch.uint8).reshape(-1, 512),
                       w_packed=w_fp4.view(torch.uint8), w_scales=w_sf.view(torch.uint8).reshape(-1, 512), gemm_out=out)
 
-    # one Gemm per 128x128 output tile
+    # one Gemm per 128x256 output tile
     alpha_bits = struct.unpack("i", struct.pack("f", alpha))[0]
     nodes = [DAG_Node(Gemm(r, c, alpha_bits), [])
-             for r in range((rows + TILE - 1) // TILE) for c in range(N // TILE)]
+             for r in range((rows + TILE - 1) // TILE) for c in range(N // GEMM_BN)]
     schedule = Schedule(globs, nodes, DAG_Node(NoOp(), nodes))
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule, memory_fraction=0.5))
 

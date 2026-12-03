@@ -45,7 +45,7 @@ struct DecAttnOp : megakernel::NoOp<config> {
             s.wait_page_ready(qpid);
             auto &q = *reinterpret_cast<q_t *>(s.pages[qpid].data);
             kittens::tma::expect(s.semaphores()[0], q);
-            kittens::tma::load_async<1, kittens::cache_policy::NORMAL>(q, g.dec_q, {b, ins[3], h, 0}, s.semaphores()[0]);
+            megakernel::tma::load_async<1>(q, g.dec_q, {b, ins[3], h, 0}, s.semaphores()[0]);
             for (int c = n; c < RING; ++c) { // pages no key block uses
                 const int pid = s.pid(1 + c);
                 s.wait_page_ready(pid);
@@ -57,8 +57,8 @@ struct DecAttnOp : megakernel::NoOp<config> {
                 else kittens::wait(s.semaphores()[1 + RING + slot], (c / RING - 1) & 1);
                 auto *kv = reinterpret_cast<kv_t *>(s.pages[pid].data);
                 kittens::tma::expect_bytes(s.semaphores()[1 + slot], 2 * sizeof(kv_t));
-                kittens::tma::load_async<1, kittens::cache_policy::NORMAL>(kv[0], g.dec_k, {b, c, h, 0}, s.semaphores()[1 + slot]);
-                kittens::tma::load_async<1, kittens::cache_policy::NORMAL>(kv[1], g.dec_v, {b, c, h, 0}, s.semaphores()[1 + slot]);
+                megakernel::tma::load_async<1>(kv[0], g.dec_k, {b, c, h, 0}, s.semaphores()[1 + slot]);
+                megakernel::tma::load_async<1>(kv[1], g.dec_v, {b, c, h, 0}, s.semaphores()[1 + slot]);
             }
         }
     };

@@ -4,56 +4,23 @@ Run on the GPU machine (RTX PRO 6000):  python megakernel/src/add_one.py
 The first run compiles the extension, which takes a minute or two.
 """
 
-from dataclasses import dataclass
 import sys
 from pathlib import Path
 
 import torch
-from torch.utils.cpp_extension import load
 
 SRC = Path(__file__).resolve().parents[1]  # megakernel/src: h3.cu, instructions.py, scheduler.py
 ROOT = SRC.parents[1]
 sys.path.insert(0, str(SRC))
 
-from instructions import AddOne, BaseGlobals, NoOp
+from build import build
+from instructions import AddOne, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 
 # must match megakernel/src/h3.cuh
 HIDDEN_DIM = 5376
 TILE_ROWS, TILE_COLS = 128, 64
-
-
-def build():
-    return load(
-        name="h3_mk",
-        sources=[str(SRC / "h3.cu")],
-        extra_include_paths=[
-            str(SRC),
-            str(ROOT / "megakernel" / "include"),
-            str(ROOT / "ThunderKittens" / "include"),
-        ],
-        extra_cuda_cflags=[
-            "-std=c++20",
-            "-O3",
-            "-DNDEBUG",
-            "-DKITTENS_HOPPER",  # TMA + mbarrier ops; sm_120 has no tcgen05, so no KITTENS_BLACKWELL
-            "-gencode=arch=compute_120a,code=sm_120a",
-            "--expt-extended-lambda",
-            "--expt-relaxed-constexpr",
-            "-Xcompiler=-fno-strict-aliasing",
-            "-Xcompiler=-Wno-psabi",
-        ],
-        extra_cflags=["-std=c++20"],
-        extra_ldflags=["-lcuda"],
-        verbose=True,
-    )
-
-
-@dataclass
-class AddOneGlobals(BaseGlobals):
-    input: torch.Tensor
-    output: torch.Tensor
 
 
 def make_schedule(globs, rows):
@@ -71,7 +38,7 @@ def run(mk, rows, mode):
     # small integers, so input + 1 is exact in bf16
     x = torch.randint(-64, 64, (rows, HIDDEN_DIM), device="cuda").to(torch.bfloat16)
     out = torch.full_like(x, float("nan"))  # NaN marks any tile the kernel never wrote
-    globs = AddOneGlobals(device=x.device, input=x, output=out)
+    globs = H3Globals(device=x.device, input_weights=x, output_weights=out)
 
     # these functions 
     schedule = make_schedule(globs, rows)
@@ -79,7 +46,7 @@ def run(mk, rows, mode):
     tensorize_instructions(globs, queues)  # pads with NoOps, sets globs.instructions / globs.timings
 
     # mk is pybind module from build() / h3.cu created in main
-    mk.h3(globs.instructions, globs.timings, globs.input, globs.output) # 4 args
+    mk.h3(*globs.args())
     torch.cuda.synchronize()
 
     missing = torch.isnan(out).sum().item()

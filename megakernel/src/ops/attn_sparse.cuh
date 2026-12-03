@@ -82,16 +82,36 @@ struct AttnSparseOp : megakernel::NoOp<config> {
         return (lo & 0xFF) | (hi & 0xFF) << 8 | (lo >> 8) << 16 | (hi >> 8) << 24;
     }
 
-    // used for S = QK^T and O += PV^T
+    // ldmatrix.x4 address of this lane for a pair of 8-row B fragments (rows 8n.., 8n + 8..) of one 32-byte chunk:
+    // matrices = (n, bytes 0-15), (n, bytes 16-31), (n + 1, 0-15), (n + 1, 16-31) = b0, b1 of n, b0, b1 of n + 1;
+    // lane L reads row 8 * (L >> 4) + (L & 7), 16-byte unit 2 * chunk + ((L >> 3) & 1), in the 64-byte swizzle of frag_offset
+    __device__ static inline uint32_t ldsm_offset(int lane, int chunk) {
+        const int row = 8 * (lane >> 4) + (lane & 7);
+        return row * 64 + (((2 * chunk + ((lane >> 3) & 1)) ^ ((row >> 1) & 3)) << 4);
+    }
+
+    // used for S = QK^T and O += PV^T. b_ldsm = ldsm_offset(lane, chunk); scales of rows 8n + frag_row for n, n + 2, n + 4,
+    // n + 6 are the 4 consecutive words at sf_offset(8n) (n = 0, 1, 8, 9), so one 128-bit load covers 4 MMAs
     __device__ static inline void mma_row(float (&acc)[16][2][2], const uint32_t (&a)[4], uint32_t a_scale, uint32_t b_smem,
-                                          const uint32_t (&b_frag)[2], uint32_t sf_lane, int chunk) {
+                                          uint32_t b_ldsm, uint32_t sf_lane, int chunk) {
+        uint32_t b_scale[16];
         #pragma unroll
-        for (int n = 0; n < 16; ++n) {
-            const uint32_t b0 = lds(b_smem + b_frag[0] + 512 * n);
-            const uint32_t b1 = lds(b_smem + b_frag[1] + 512 * n);
-            const uint32_t b_scale = lds(b_smem + sf_lane + sf_offset(8 * n, chunk));
-            fp4_mma::fma(acc[n][0][0], acc[n][0][1], acc[n][1][0], acc[n][1][1], a[0], a[1], a[2], a[3], b0, b1,
-                         acc[n][0][0], acc[n][0][1], acc[n][1][0], acc[n][1][1], a_scale, b_scale);
+        for (int g = 0; g < 4; ++g) {
+            const int n = (g & 1) + 8 * (g >> 1); // 0, 1, 8, 9
+            asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(b_scale[n]), "=r"(b_scale[n + 2]), "=r"(b_scale[n + 4]), "=r"(b_scale[n + 6])
+                         : "r"(b_smem + sf_lane + sf_offset(8 * n, chunk)));
+        }
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            uint32_t b[4];
+            ldsm_x4(b, b_smem + b_ldsm + 1024 * p);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int n = 2 * p + j;
+                fp4_mma::fma(acc[n][0][0], acc[n][0][1], acc[n][1][0], acc[n][1][1], a[0], a[1], a[2], a[3], b[2 * j],
+                             b[2 * j + 1], acc[n][0][0], acc[n][0][1], acc[n][1][0], acc[n][1][1], a_scale, b_scale[n]);
+            }
         }
     }
 
@@ -233,8 +253,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
             // set up online softmax counters
             float output[16][2][2] = {};
             float row_max[2] = {-INFINITY, -INFINITY}, row_sum[2] = {0.f, 0.f};
-            const uint32_t frag[2][2] = {{frag_offset(frag_row, frag_col, 0, 0), frag_offset(frag_row, frag_col, 0, 1)},  // swizzle
-                                         {frag_offset(frag_row, frag_col, 1, 0), frag_offset(frag_row, frag_col, 1, 1)}};
+            const uint32_t frag[2] = {ldsm_offset(lane, 0), ldsm_offset(lane, 1)};  // ldmatrix addresses, swizzled
             const uint32_t sf_lane = frag_row * 16;
 
             // for every K block we're going to multiply by...
@@ -354,7 +373,10 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                                                  score[4 * group + 3][r][0], 
                                                  score[4 * group + 3][r][1]);
                     }
-                    const uint32_t p_scale = p_scale_frag(group_scale[frag_col & 1][2 * chunk], group_scale[frag_col & 1][2 * chunk + 1], frag_col);
+                    // select, not group_scale[frag_col & 1]: a runtime index would put the array in local memory
+                    const float s0 = (frag_col & 1) ? group_scale[1][2 * chunk] : group_scale[0][2 * chunk];
+                    const float s1 = (frag_col & 1) ? group_scale[1][2 * chunk + 1] : group_scale[0][2 * chunk + 1];
+                    const uint32_t p_scale = p_scale_frag(s0, s1, frag_col);
                     mma_row(output, p_frag, p_scale, v_smem, frag[chunk], sf_lane, chunk);
                 }
                 fence_reads_before_tma();

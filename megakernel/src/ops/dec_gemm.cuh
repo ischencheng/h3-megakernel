@@ -52,11 +52,11 @@ struct DecGemmOp : megakernel::NoOp<config> {
                 auto *a = reinterpret_cast<tile_t *>(s.pages[pid].data), *w = a + 1;
                 kittens::tma::expect_bytes(s.semaphores()[slot], 2 * sizeof(tile_t));
                 if (ins[1] == W2) {
-                    kittens::tma::load_async(*a, g.dec_a_ffn, {0, 0, m, i}, s.semaphores()[slot]);
-                    kittens::tma::load_async(*w, g.dec_w_ffn, {0, 0, wtile, i}, s.semaphores()[slot]);
+                    megakernel::tma::load_async(*a, g.dec_a_ffn, {0, 0, m, i}, s.semaphores()[slot]);
+                    megakernel::tma::load_async(*w, g.dec_w_ffn, {0, 0, wtile, i}, s.semaphores()[slot]);
                 } else {
-                    kittens::tma::load_async(*a, g.dec_a, {0, 0, m, i}, s.semaphores()[slot]);
-                    kittens::tma::load_async(*w, g.dec_w, {0, 0, wtile, i}, s.semaphores()[slot]);
+                    megakernel::tma::load_async(*a, g.dec_a, {0, 0, m, i}, s.semaphores()[slot]);
+                    megakernel::tma::load_async(*w, g.dec_w, {0, 0, wtile, i}, s.semaphores()[slot]);
                 }
             }
         }

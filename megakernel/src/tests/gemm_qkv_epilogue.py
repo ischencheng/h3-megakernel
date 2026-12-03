@@ -13,7 +13,7 @@ from fastvideo.models.dits.minimax_h3_fusions.qknorm_rope import fused_qknorm_ro
 from flashinfer import fp4_quantize, mm_fp4
 
 from norm1 import build, gpu_ms, print_timings
-from instructions import GemmQkv, H3Globals, NoOp
+from instructions import GEMM_BN, GemmQkv, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 H, HEADS, D = 5376, 56, 128  # K = hidden, 56 heads x 128 per q / k / v (minimax_h3.py to_q/to_k/to_v)
@@ -52,10 +52,10 @@ def run(mk, rows):
                       w_scales=torch.cat([sf.view(torch.uint8).reshape(-1, 512) for _, sf, _ in w_q]),
                       q_norm_weight=norm_w[0], k_norm_weight=norm_w[1], rope_cos=cos_p, rope_sin=sin_p, q=q, k=k, v=v, gate=gate)
 
-    # one GemmQkv per 128x128 output tile; col tile c is head c % 56 of section c // 56
+    # one GemmQkv per 128x256 output tile; col tile c holds heads 2c % 56, +1 of section 2c // 56
     alpha_bits = [struct.unpack("i", struct.pack("f", a))[0] for a in alphas]
-    nodes = [DAG_Node(GemmQkv(r, c, alpha_bits[c // HEADS]), [])
-             for r in range(pad // TILE) for c in range(N // TILE)]
+    nodes = [DAG_Node(GemmQkv(r, c, alpha_bits[c * GEMM_BN // (HEADS * D)]), [])
+             for r in range(pad // TILE) for c in range(N // GEMM_BN)]
     schedule = Schedule(globs, nodes, DAG_Node(NoOp(), nodes))
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule, memory_fraction=0.5))
 

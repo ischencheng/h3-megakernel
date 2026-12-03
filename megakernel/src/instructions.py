@@ -103,6 +103,8 @@ DUMMIES = {
     "dec_gate": ((2, 2048), torch.float32),
     "dec_cos": ((128, 48), torch.float32),
     "dec_sin": ((128, 48), torch.float32),
+    "row_map": ((1,), torch.int32),
+    "tile_rows": ((1,), torch.int32),
 }
 
 
@@ -178,6 +180,8 @@ class H3Globals(BaseGlobals):
     dec_gate: Tensor | None = None
     dec_cos: Tensor | None = None
     dec_sin: Tensor | None = None
+    row_map: Tensor | None = None
+    tile_rows: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -291,14 +295,15 @@ class NormModQuant(Instruction):
 
 
 OPCODE_GEMM = 4  # must match megakernel/src/h3.cuh
+GEMM_BN = 256  # output columns per GEMM instruction, GemmT::BN in ops/gemm.cuh
 
 
 @dataclass
 class Gemm(Instruction):
-    """GemmOp: one 128x128 tile of C = A @ B.T, A = packed, B = w_packed (NVFP4)"""
+    """GemmOp: one 128x256 tile of C = A @ B.T, A = packed, B = w_packed (NVFP4)"""
 
     row_tile: int    # s.instruction()[1]: 128-row tile of A / C
-    col_tile: int    # s.instruction()[2]: 128-row tile of B = 128-col tile of C
+    col_tile: int    # s.instruction()[2]: 256-row tile of B = 256-col tile of C
     alpha_bits: int  # s.instruction()[3]: float32 bits of 1 / (gsf_A * gsf_B)
 
     @classmethod
@@ -318,7 +323,9 @@ OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmQkv(Gemm):
-    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 28 picks which"""
+
+    scatter: int = 0  # s.instruction()[4]: 1 = A rows are compact, row r goes to q/k/v/gate row row_map[r]
 
     @classmethod
     def opcode(cls) -> int:
@@ -344,8 +351,8 @@ OPCODE_GEMM_FC1 = 11  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmFc1(Gemm):
-    """GemmFc1Op: C = y @ W_fc1.T for 64 value | 64 gate rows of the repacked W_fc1,
-    epilogue value * silu(gate) -> NVFP4 chunk col_tile of ffn_packed / ffn_scales"""
+    """GemmFc1Op: C = y @ W_fc1.T for two 128-row tiles of 64 value | 64 gate rows of the repacked W_fc1,
+    epilogue value * silu(gate) -> NVFP4 chunks 2 col_tile, 2 col_tile + 1 of ffn_packed / ffn_scales"""
 
     gsf_bits: int  # s.instruction()[4]: float32 bits of the fc_out input global scale
 
@@ -485,6 +492,7 @@ class AttnGate(Instruction):
     block: int     # s.instruction()[1]
     head: int      # s.instruction()[2]
     gsf_bits: int  # s.instruction()[3]: float32 bits of the to_out input global scale
+    compact: int = 0  # s.instruction()[4]: 1 = write o_packed / o_scales row tile_rows[r], skipping pad rows
 
     @classmethod
     def opcode(cls) -> int:

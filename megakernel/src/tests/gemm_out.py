@@ -13,7 +13,7 @@ from flashinfer import mm_fp4
 
 from gemm_qkv_epilogue import quantize
 from norm1 import build, gpu_ms, print_timings
-from instructions import GemmOut, H3Globals, NoOp
+from instructions import GEMM_BN, GemmOut, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 H, K = 5376, 56 * 128  # N = hidden, K = attention width (to_out: 7168 -> 5376)
@@ -37,10 +37,10 @@ def run(mk, rows):
                       o_packed=o_fp4.view(torch.uint8), o_scales=o_sf.view(torch.uint8).reshape(-1, 512),
                       w_out_packed=w_fp4.view(torch.uint8), w_out_scales=w_sf.view(torch.uint8).reshape(-1, 512))
 
-    # one GemmOut per 128x128 output tile, gate_msa at column 2H of a table row
+    # one GemmOut per 128x256 output tile, gate_msa at column 2H of a table row
     alpha_bits = struct.unpack("i", struct.pack("f", alpha))[0]
     nodes = [DAG_Node(GemmOut(r, c, alpha_bits, 2 * H), [])
-             for r in range((rows + TILE - 1) // TILE) for c in range(H // TILE)]
+             for r in range((rows + TILE - 1) // TILE) for c in range(H // GEMM_BN)]
     schedule = Schedule(globs, nodes, DAG_Node(NoOp(), nodes))
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule, memory_fraction=0.5))
 

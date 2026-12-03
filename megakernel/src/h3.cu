@@ -102,5 +102,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::dec_wbias,
         &globals_t::dec_gate,
         &globals_t::dec_cos,
-        &globals_t::dec_sin);
+        &globals_t::dec_sin,
+        &globals_t::row_map,
+        &globals_t::tile_rows);
 }

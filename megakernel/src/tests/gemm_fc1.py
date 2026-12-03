@@ -14,7 +14,7 @@ from flashinfer import fp4_quantize, mm_fp4
 
 from gemm_qkv_epilogue import quantize
 from norm1 import build, gpu_ms, print_timings
-from instructions import GemmFc1, H3Globals, NoOp
+from instructions import GEMM_BN, GemmFc1, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 H, F = 5376, 14336  # K = hidden, ffn_dim
@@ -51,7 +51,7 @@ def run(mk, rows):
     alpha_bits = struct.unpack("i", struct.pack("f", alpha))[0]
     gsf_bits = struct.unpack("i", struct.pack("f", gsf_t.item()))[0]
     nodes = [DAG_Node(GemmFc1(r, c, alpha_bits, gsf_bits), [])
-             for r in range(num_tiles) for c in range(F // CHUNK)]
+             for r in range(num_tiles) for c in range(2 * F // GEMM_BN)]
     schedule = Schedule(globs, nodes, DAG_Node(NoOp(), nodes))
     tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule, memory_fraction=0.5))
 

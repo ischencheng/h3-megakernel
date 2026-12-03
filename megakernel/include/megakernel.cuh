@@ -119,8 +119,9 @@ __device__ inline void mk_internal(const globals &g) {
     if (kittens::warpid() < config::NUM_CONSUMER_WARPS) {
         ::megakernel::consumer::main_loop<config, globals, ops...>(g, mks);
     } else {
-        kittens::warpgroup::decrease_registers<config::NON_CONSUMER_REGISTERS>();
-        switch (kittens::warpgroup::warpid()) {
+        if constexpr (config::SETMAXNREG) kittens::warpgroup::decrease_registers<config::NON_CONSUMER_REGISTERS>();
+        // without setmaxnreg there is no launcher warp (config.cuh), so the controller is the third producer warp
+        switch (kittens::warpid() - config::NUM_CONSUMER_WARPS) {
         case 0:
             ::megakernel::loader::main_loop<config, globals, ops...>(g, mks);
             break;
@@ -128,11 +129,11 @@ __device__ inline void mk_internal(const globals &g) {
             ::megakernel::storer::main_loop<config, globals, ops...>(g, mks);
             break;
         case 2:
-            ::megakernel::launcher::main_loop<config, globals, ops...>(g, mks);
+            if constexpr (config::SETMAXNREG) ::megakernel::launcher::main_loop<config, globals, ops...>(g, mks);
+            else ::megakernel::controller::main_loop<config, globals, ops...>(g, mks);
             break;
         case 3:
-            ::megakernel::controller::main_loop<config, globals, ops...>(g,
-                                                                         mks);
+            ::megakernel::controller::main_loop<config, globals, ops...>(g, mks);
             break;
         default:
             asm volatile("trap;");

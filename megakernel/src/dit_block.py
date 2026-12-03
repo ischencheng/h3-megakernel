@@ -1,6 +1,8 @@
 """Instruction DAG of one H3 DiT block, on one set of H3Globals buffers.
 
-Every row is in tile order: x has 128 * blocks rows, 64 per VSA tile, pad rows included.
+Attention runs on rows in tile order (128 * blocks rows, 64 per VSA tile, pad rows included). The residual stream x and
+the linears run on compact rows: the real tokens in tile order with the pad rows left out, padded with zero rows to a
+whole 128-row tile. GEMM_QKV scatters its rows into tile order (row_map), ATTN_GATE gathers them back (tile_rows).
 """
 
 import struct
@@ -11,7 +13,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from instructions import (
-    AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
+    GEMM_BN, AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import DAG_Node, ScheduleBuilder
@@ -125,6 +127,25 @@ def random_model(text=214, audio=200, video=(37, 24, 42), sparsity=0.8, seed=0):
         tile_sizes=sizes, prefix=prefix, video_spans=video_spans, sparsity=sparsity)
 
 
+def compact_rows(tile_sizes: Tensor, rows: int):
+    """row_map [S] = tile-order row of each compact row, tile_rows [rows] = compact row of each tile-order row or -1"""
+    padded = F.pad(tile_sizes, (0, rows // 64 - tile_sizes.numel()))
+    row = torch.arange(rows, device=tile_sizes.device)
+    valid = row % 64 < padded[row // 64]
+    row_map = row[valid].to(torch.int32)
+    tile_rows = torch.full((rows,), -1, dtype=torch.int32, device=tile_sizes.device)
+    tile_rows[row_map.long()] = torch.arange(row_map.numel(), dtype=torch.int32, device=tile_sizes.device)
+    return row_map, tile_rows
+
+
+def to_compact(t: Tensor, row_map: Tensor, fill=0):
+    """rows of t (tile order) at row_map, then fill rows up to a whole 128-row tile"""
+    S = row_map.numel()
+    out = torch.full((-(-S // TILE) * TILE, *t.shape[1:]), fill, dtype=t.dtype, device=t.device)
+    out[:S] = t[row_map.long()]
+    return out
+
+
 def repack_fc1(fc1: Nvfp4Linear):
     """Reorder fc_in's rows so each 128-row tile is 64 value | 64 gate rows, as GemmFc1 reads them"""
     idx = torch.arange(FFN, device=fc1.packed.device).view(-1, 64)
@@ -156,6 +177,9 @@ class DitBlock(ScheduleBuilder):
 
         zeros = lambda *shape, dtype=torch.uint8: torch.zeros(shape, dtype=dtype, device=model.x.device)
         bf16, f32_t, i32 = torch.bfloat16, torch.float32, torch.int32
+        row_map, tile_rows = compact_rows(model.tile_sizes, rows)
+        crows = -(-row_map.numel() // TILE) * TILE  # compact rows, a whole number of tiles
+        pad_index = model.adaln_table.shape[0] - 1  # the all-zero table row of the pad tokens
         w_fc1_packed, w_fc1_scales = repack_fc1(lin["fc_in"])
         q_fp4, k_fp4, v_fp4 = zeros(HEADS, rows, D // 2), zeros(HEADS, rows, D // 2), zeros(HEADS, D, rows // 2)
         q_sf, k_sf, v_sf = zeros(HEADS, rows, D // 16), zeros(HEADS, rows, D // 16), zeros(HEADS, D, rows // 16)
@@ -164,17 +188,19 @@ class DitBlock(ScheduleBuilder):
         return DitBlockGlobals(
             device=model.x.device, params=params,
             # weights and inputs
-            x=model.x.clone(),  # updated in place
+            x=to_compact(model.x, row_map),  # compact, updated in place
             norm_weight_vec=torch.stack([model.norm1, model.norm2]),
-            adaln_table=model.adaln_table, adaln_index=model.adaln_index,
+            adaln_table=model.adaln_table, adaln_index=to_compact(model.adaln_index, row_map, pad_index),
+            row_map=row_map, tile_rows=tile_rows,
             w_packed=torch.cat([l.packed for l in qkv]), w_scales=torch.cat([l.scales for l in qkv]),
-            q_norm_weight=model.norm_q, k_norm_weight=model.norm_k, rope_cos=model.rope_cos, rope_sin=model.rope_sin,
+            q_norm_weight=model.norm_q, k_norm_weight=model.norm_k,
+            rope_cos=to_compact(model.rope_cos, row_map), rope_sin=to_compact(model.rope_sin, row_map),
             w_out_packed=lin["to_out"].packed, w_out_scales=lin["to_out"].scales,
             w_fc1_packed=w_fc1_packed, w_fc1_scales=w_fc1_scales,
             w_fc2_packed=lin["fc_out"].packed, w_fc2_scales=lin["fc_out"].scales,
             tile_sizes=tile_sizes, kv_valid=tile_sizes,
             # intermediates
-            packed=zeros(rows, H // 2), scales=zeros(blocks * (H // 64), 512),
+            packed=zeros(crows, H // 2), scales=zeros(crows // TILE * (H // 64), 512),
             **{name: zeros(rows, HEADS * D, dtype=bf16) for name in ("q", "k", "v", "gate")},
             **{name: zeros(HEADS, tiles, D, dtype=f32_t) for name in ("q_pooled", "k_pooled", "v_pooled")},
             q_fp4=q_fp4, q_sf=q_sf, k_fp4=k_fp4, k_sf=k_sf, v_fp4=v_fp4, v_sf=v_sf,
@@ -183,8 +209,8 @@ class DitBlock(ScheduleBuilder):
             q2k_idx=zeros(HEADS, blocks, blocks, dtype=i32), q2k_num=zeros(HEADS, blocks, dtype=i32),
             q2k_quad=zeros(HEADS, blocks, blocks), vsa_scores=zeros(HEADS, tiles, tiles, dtype=f32_t),
             attn_out=zeros(HEADS, rows, D, dtype=bf16),
-            o_packed=zeros(rows, HEADS * D // 2), o_scales=zeros(blocks * (HEADS * D // 64), 512),
-            ffn_packed=zeros(rows, FFN // 2), ffn_scales=zeros(blocks * (FFN // 64), 512))
+            o_packed=zeros(crows, HEADS * D // 2), o_scales=zeros(crows // TILE * (HEADS * D // 64), 512),
+            ffn_packed=zeros(crows, FFN // 2), ffn_scales=zeros(crows // TILE * (FFN // 64), 512))
 
     @classmethod
     def make_dag(cls, globs: DitBlockGlobals, stop_after_op: str | None = None, layer_limit: int | None = None):
@@ -192,36 +218,47 @@ class DitBlock(ScheduleBuilder):
         stop_after_op: name of the last stage to run, e.g. "qkv" """
         assert layer_limit is None, "one block only"
         p = globs.params
-        rows, tiles = globs.x.shape[0], globs.k_pooled.shape[1]
+        rows, tiles = globs.q.shape[0], globs.k_pooled.shape[1]
         assert rows % TILE == 0 and (tiles + 1) // 2 == rows // TILE, f"{rows} rows do not hold {tiles} tiles"
-        blocks = range(rows // TILE)
+        blocks = range(rows // TILE)  # 128-row blocks in tile order
+        ctiles = range(globs.x.shape[0] // TILE)  # 128-row tiles of compact rows
         groups = range(0, HEADS, HEAD_GROUP)
+
+        # compact row of the first token of each VSA tile; a tile (<= 64 rows) or a block (<= 128) spans <= 2 compact tiles
+        start = [0]
+        for n in globs.tile_sizes[:tiles].tolist():
+            start.append(start[-1] + n)
+        first_ctile = lambda lo: lo // TILE
+        block_ctiles = lambda r: sorted({start[2 * r] // TILE, (start[min(2 * r + 2, tiles)] - 1) // TILE})
+        # QKV of compact tile c signals ("qkv", c) and ("qkv", c - 1), so slot ("qkv", c) covers compact tiles c and c + 1
+        qkv_signal = lambda c: [("qkv", c), ("qkv", c - 1)] if c else ("qkv", c)
+        gate_signal = lambda r: [("gate", c) for c in block_ctiles(r)] if len(block_ctiles(r)) > 1 else ("gate", block_ctiles(r)[0])
 
         # (stage, [(instruction, slot it waits on, slot it signals)])
         stages = [
-            ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS])), ("norm1", r), ("qkv", r))
-                     for r in blocks for c in range(4 * HEADS)]),
-            ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", t // 2), ("pool", h // HEAD_GROUP))
+            ("norm1", [(NormModQuant(c, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", c)) for c in ctiles]),
+            ("qkv", [(GemmQkv(c, n, f32_bits(p.alpha_qkv[n * GEMM_BN // (HEADS * D)]), 1), ("norm1", c), qkv_signal(c))
+                     for c in ctiles for n in range(4 * HEADS * D // GEMM_BN)]),
+            ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", first_ctile(start[t])), ("pool", h // HEAD_GROUP))
                       for t in range(tiles) for h in groups]),
             # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
-            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", r), ("ready", h // HEAD_GROUP))
+            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", block_ctiles(r)[0]), ("ready", h // HEAD_GROUP))
                        for r in blocks for h in groups]),
             ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
                          ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
                         for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
             ("sparse", [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP), ("sparse", r))
                         for h in range(HEADS) for r in blocks]),
-            ("gate", [(AttnGate(r, h, f32_bits(p.gsf_out)), ("sparse", r), ("gate", r))
+            ("gate", [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r), gate_signal(r))
                       for h in range(HEADS) for r in blocks]),
-            ("out", [(GemmOut(r, c, f32_bits(p.alpha_out), 2 * H), ("gate", r), ("out", r))
-                     for r in blocks for c in range(H // TILE)]),
+            ("out", [(GemmOut(c, n, f32_bits(p.alpha_out), 2 * H), ("gate", c), ("out", c))
+                     for c in ctiles for n in range(H // GEMM_BN)]),
             # overwrites packed / scales of norm1: safe, "out" comes after every QKV instruction
-            ("norm2", [(NormModQuant(r, 3 * H, 4 * H, f32_bits(p.gsf_fc1), 1), ("out", r), ("norm2", r)) for r in blocks]),
-            ("fc1", [(GemmFc1(r, c, f32_bits(p.alpha_fc1), f32_bits(p.gsf_fc2)), ("norm2", r), ("fc1", r))
-                     for r in blocks for c in range(2 * FFN // TILE)]),
-            ("fc2", [(GemmFc2(r, c, f32_bits(p.alpha_fc2), 5 * H), ("fc1", r), ("fc2", r))
-                     for r in blocks for c in range(H // TILE)]),
+            ("norm2", [(NormModQuant(c, 3 * H, 4 * H, f32_bits(p.gsf_fc1), 1), ("out", c), ("norm2", c)) for c in ctiles]),
+            ("fc1", [(GemmFc1(c, n, f32_bits(p.alpha_fc1), f32_bits(p.gsf_fc2)), ("norm2", c), ("fc1", c))
+                     for c in ctiles for n in range(2 * FFN // GEMM_BN)]),
+            ("fc2", [(GemmFc2(c, n, f32_bits(p.alpha_fc2), 5 * H), ("fc1", c), ("fc2", c))
+                     for c in ctiles for n in range(H // GEMM_BN)]),
         ]
         names = [name for name, _ in stages]
         assert stop_after_op is None or stop_after_op in names, f"stop_after_op must be one of {names}"
@@ -232,7 +269,8 @@ class DitBlock(ScheduleBuilder):
             for ins, wait, signal in instructions:
                 ins.wait, ins.signal = wait, signal
                 node = DAG_Node(ins, producers[wait])
-                producers.setdefault(signal, []).append(node)
+                for slot in (signal if isinstance(signal, list) else [signal]):
+                    producers.setdefault(slot, []).append(node)
                 stage_nodes.append(node)
             nodes += stage_nodes
             if name == stop_after_op:
