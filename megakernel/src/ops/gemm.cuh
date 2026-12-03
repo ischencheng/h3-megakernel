@@ -260,8 +260,8 @@ struct GemmT : megakernel::NoOp<config> {
                                               megakernel::state<config> &s) {
             #pragma unroll
             for (int i = 0; i < STAGES; ++i) {
-                kittens::init_semaphore(s.semaphores()[FULL + i], 1);
-                kittens::init_semaphore(s.semaphores()[EMPTY + i], config::NUM_CONSUMER_WARPS);
+                kittens::init_semaphore(s.semaphores()[FULL + i], 1); // tile is ready, full of data for gemm
+                kittens::init_semaphore(s.semaphores()[EMPTY + i], config::NUM_CONSUMER_WARPS); // tile released computation complete in consumer
             }
             kittens::init_semaphore(s.semaphores()[OUT_FULL], config::NUM_CONSUMER_WARPS); // a 64-row half is staged
             kittens::init_semaphore(s.semaphores()[OUT_EMPTY], 1); // storer done reading
@@ -276,7 +276,7 @@ struct GemmT : megakernel::NoOp<config> {
         template <typename globals>
         static __device__ void load_b(const globals &g, megakernel::state<config> &s, int i, uint8_t *page, uint8_t *sf) {
             const auto &[A, SFA, B, SFB] = operands(g);
-            const int layer = s.instruction()[LAYER_WORD], col_tile = s.instruction()[2];
+            const int layer = s.instruction()[LAYER_WORD], col_tile = s.instruction()[2]; // B is this layer's weight
             megakernel::tma::load_async(*reinterpret_cast<stage_t *>(page + 8192), B, {0, layer, col_tile, i}, s.semaphores()[FULL + i % STAGES]);
             #pragma unroll
             for (int k = 0; k < 2; ++k)
@@ -305,8 +305,8 @@ struct GemmT : megakernel::NoOp<config> {
             s.wait_page_ready(sf_pid);
             #pragma unroll
             for (int i = 0; i < STAGES; ++i) {
-                s.wait_page_ready(s.pid(i));
-                kittens::tma::expect_bytes(s.semaphores()[FULL + i], BYTES);
+                s.wait_page_ready(s.pid(i)); // acquire page from prev. instruction
+                kittens::tma::expect_bytes(s.semaphores()[FULL + i], BYTES); // once everything loaded
                 load_b(g, s, i, page(i), sf + SF_BYTES * i);
             }
             wait_for_producers(g, s);
@@ -315,7 +315,9 @@ struct GemmT : megakernel::NoOp<config> {
             for (int i = STAGES; i < K_STAGES; ++i) {
                 const int slot = i % STAGES;
                 kittens::wait(s.semaphores()[EMPTY + slot], (i / STAGES - 1) & 1); // consumers done with stage i - 3
-                kittens::tma::expect_bytes(s.semaphores()[FULL + slot], BYTES);
+                kittens::tma::expect_bytes(s.semaphores()[FULL + slot], BYTES); // once everything loaded
+
+                /* load inputs to gemm */
                 load_b(g, s, i, page(i), sf + SF_BYTES * slot);
                 load_a(g, s, i, page(i), sf + SF_BYTES * slot);
             }
@@ -356,11 +358,13 @@ struct GemmT : megakernel::NoOp<config> {
             const uint32_t sfa_off = (ra % 32) * 16 + (ra / 32) * 4;
             const uint32_t sfb_off = 1024 + gid * 16 + (wn / 32) * 4; // n-tile n (< 4) at + 128 n, n + 4 at + 4
             uint32_t a[2][2][4], b[2][8][2], sfa[2][2], sfb[2][8];
+            // accumulators for the 32x64 piece: acc[m][n] is a 16x8 block
+            // [0], [1]: row gid, cols 2*tid, +1; [2], [3]: row gid + 8, same cols
             float acc[2][8][4] = {};
             for (int i = 0; i < K_STAGES; i++) {
                 const int slot = i % STAGES;
                 const int page_id = s.pid(slot);
-                kittens::wait(s.semaphores()[FULL + slot], (i / STAGES) & 1);
+                kittens::wait(s.semaphores()[FULL + slot], (i / STAGES) & 1); // stage i landed
                 const uint32_t at_base = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[page_id].data));
                 const uint32_t bt_base = at_base + 8192;
                 const uint32_t sf = sf_base + SF_BYTES * slot;
@@ -375,6 +379,9 @@ struct GemmT : megakernel::NoOp<config> {
                         ldsm4(r, stage_t::idx(bt_base, make_int2(wn + 8 * (n + (j >> 1)) + r8, 32 * kh + 16 * (j & 1))));
                         b[kh][n][0] = r[0], b[kh][n][1] = r[1], b[kh][n + 1][0] = r[2], b[kh][n + 1][1] = r[3];
                     }
+                    // scales - one uint32 per mma (byte j scales k = 16j..16j+15)
+                    // 128x4 swizzle with 4 bytes together at  (r%32)*16 + (r/32)*4
+                    // CuTe SFALayout (mma_traits_sm120.hpp:158): lane holds A row gid + 8 * (lane % 2); SFBLayout: B row gid
                     #pragma unroll
                     for (int m = 0; m < 2; m++)
                         asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(sfa[kh][m]) : "r"(sf + 512 * kh + sfa_off + 256 * m));
@@ -383,12 +390,16 @@ struct GemmT : megakernel::NoOp<config> {
                         asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];\n" : "=r"(sfb[kh][n]), "=r"(sfb[kh][n + 4])
                                      : "r"(sf + 512 * kh + sfb_off + 128 * n));
                 }
+
+                /* sync to indicate data has been read from all threads */
                 fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[EMPTY + slot]); // stage can be refilled
                 if (i >= K_STAGES - STAGES) s.warp_finish_page(page_id, 1); // last uses: the next instruction may load here
                 if (!RESIDUAL && i == K_STAGES - 1) s.warp_finish_page(sf_pid, 1); // RESIDUAL: the storer frees it
 
+                // acc += a * b^T with block scales
+                // m 
                 #pragma unroll
                 for (int kh = 0; kh < 2; kh++)
                     #pragma unroll
@@ -396,6 +407,8 @@ struct GemmT : megakernel::NoOp<config> {
                         #pragma unroll
                         for (int n = 0; n < 8; n++) {
                             float *d = acc[m][n];
+                            /* fused multiply add cute instruction */
+                            /* 1-4 output, 5-8 A, 9-10 B, 11-14 accumulator, 15 A scales, 16 B scales*/
                             fp4_mma::fma(d[0], d[1], d[2], d[3], a[kh][m][0], a[kh][m][1], a[kh][m][2], a[kh][m][3],
                                          b[kh][n][0], b[kh][n][1], d[0], d[1], d[2], d[3], sfa[kh][m], sfb[kh][n]);
                         }
@@ -506,7 +519,7 @@ struct GemmT : megakernel::NoOp<config> {
                     kittens::tma::store_async_read_wait(); // TMA done reading the page
                 }
                 __syncwarp();
-                kittens::warp::arrive(s.semaphores()[OUT_EMPTY]);
+                kittens::warp::arrive(s.semaphores()[OUT_EMPTY]); // empty sempahore
             }
             if (kittens::laneid() == 0) {
                 kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op

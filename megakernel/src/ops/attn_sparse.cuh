@@ -206,6 +206,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
             const int first = min(num_blocks, KV_STAGES);
             for (int i = 0; i < first; ++i) {
                 kvs[i] = kv_at(i);
+                // we need to wait for the PREVIOUS instruction on this SM to free up these smem pages for the loader to tma into for the first K,V
                 s.wait_page_ready(s.pid(i));
                 load_tiles(i, kvs[i]);
             }
@@ -218,6 +219,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
             // then each stage again once all 8 consumers are done with it
             for (int i = KV_STAGES; i < num_blocks; ++i) {
                 const int kv = kv_at(i);
+                // otherwise, we're waiting on this instruction's own consumer warps to release that semaphore (technically a spin wait)
                 kittens::wait(s.semaphores()[KV_EMPTY + i % KV_STAGES], (i / KV_STAGES - 1) & 1);
                 load_tiles(i, kv);
                 load_scales(i, kv);
@@ -345,6 +347,7 @@ struct AttnSparseOp : megakernel::NoOp<config> {
                     #pragma unroll
                     for (int group = 0; group < 4; ++group) {
                         const float group_scaled = group_max[group] == -INFINITY ? 0.f : group_max[group] * scale_log2;
+                        // get the quantization scale
                         group_scale[r][group] = ex2(group_max[group] * scale_log2 - max_scaled + FP4_SCALE_LOG2);
                         const float offset = group_scaled + FP4_SCALE_LOG2;
                         float group_sum = 0.f;
