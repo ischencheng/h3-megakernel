@@ -1,85 +1,31 @@
-University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Project - H3 Megakernel
+University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Project - Megakernel for Minimax H3
 
 * Chen Cheng, Ryan Morris, Neel Shejwalkar
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
 ### Demo
+--
 
-https://github.com/user-attachments/assets/5839d2a3-41d2-468b-96dc-6bdff2e7ea01
+# Motivation
+Fast inference on large AI models is difficult, and yet extremely valuable - massive economic and convenience benefits arise from running large AI models efficiently in datacenters or on personal computers. A vast depth of techniques exist to accelerate the speed of these models, many of them involving lower level GPU programming. AI models are defined by their architecture, a blueprint of neural network layers and processing steps to turn an input, like a prompt, into an output, like an answer. Calculating the output of these layers, concretely, boils down to executing a strict sequence of GPU-friendly operations, like matrix multiplication for example. It makes sense, then, that the faster you can run each individual operation, usually executed as a separate GPU kernel, the faster the inference of your overall AI model will be! A large amount of GPU engineering effort has historically been poured into speeding up these highly performant kernels.
 
-This is a 5 s clip at 1344x768 with audio, generated on one RTX PRO 6000.
+Running the calculations for a capable AI model can easily result in several thousand to millions of kernel launches depending on various factors, even for optimized libraries. Recently, emerging research has looked into reducing the time spent *between* operations. The pinnacle of this idea is the **megakernel**, a technique pioneered by Stanford lab [Hazy Research](https://hazyresearch.stanford.edu/) where the entire sequence of operations within an AI model's architecture is explicitly written into a single kernel. Megakernels expose far more opportunities for fine-grained scheduling and synchronization between operations across the SMs and warps of a GPU, eliminating pockets of idle time called bubbles.
 
-### H3 Megakernel
+![alt text](image.png)
+Diagram from CMU 15-779 slides, Lecture 7 
 
-MiniMax-H3 turns a text prompt into video with sound. It has a text encoder, a DiT, a video decoder and an audio decoder. Our goal is to run all four in one CUDA launch and measure what fusion buys at each stage. We expect fusion to help less as kernels get bigger.
+Hazy Research did a promising initial proof-of-concept on Llama-3.2-1b, a relatively small large language model, using their own custom megakernel compiler and runtime framework. Our goal was to extend their work to a generative video model instead of an LLM, specifically Minimax H3. The operations that make up the architecture of video models have significantly different properties than those of language models, and so we were interested to what extent this idea remains successful under this new type of workload.
 
-### Milestones
+# Background
+Below, we'll explain the background of several important concepts to set up our project.
 
-| Milestone | Date | Goal |
-|---|---|---|
-| [Milestone 1](docs/milestones/m1.md) | 11/11 | Profile the baseline and run the DiT MLP block in one launch inside FastVideo |
-| [Milestone 2](docs/milestones/m2.md) | 11/18 | Do the same for the attention half of the DiT, the text encoder and the decoders, and compare each with FastVideo |
-| [Milestone 3](docs/milestones/m3.md) | 11/30 | Integrate all stages into one megakernel |
-| [Final](docs/milestones/final.md) | 12/6 | Test different prompts and report the results |
+## Minimax H3
+The particular model we are building our megakernel for is [Minimax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3), a video generation model developed by AI lab MiniMax. 
 
-The hand-offs between stages are in [docs/contract.md](docs/contract.md).
+## Hazy Megakernel Framework
 
-### Layout
+# Code
 
-```
-docs/       milestones and the stage contract
-baseline/   runs FastVideo, swaps our stages into it and benchmarks them
-harness/    checkpoint weights, the FP32 reference, error checks and the L2 flush
-stages/     text_encoder, dit, video_decoder, audio_decoder
-skeleton/   the final single launch
-results/    measured numbers
-FastVideo/  FastVideo at ce970eb, as a submodule
-third_party/  HuggingArch with an H3 overlay, as a submodule
-```
+# Results
 
-### Checkpoint
-
-We use [FastH3 V2 NVFP4 Consumer](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer) at `9d0d0d3` and run it with [FastVideo](https://github.com/hao-ai-lab/FastVideo) at `ce970eb`. It is H3 distilled to 8 steps, with most large linears stored in NVFP4, a 4-bit format with one scale per 16 values.
-
-The text encoder is Qwen3-VL cut to 50 layers. The DiT has 50 blocks with sparse attention on 64-token tiles. The video decoder is a 26-block lightweight VAE with INT8 weights. We generate 1344x768, 5 s clips (124 frames) with 8 forwards and no CFG.
-
-FastVideo offloads models to the host by default. We turn that off, because one launch needs every model on the GPU.
-
-### Running
-
-The whole pipeline needs a FastVideo checkout at `ce970eb` with the `cutlass` and `tk` submodules under `fastvideo-kernel/include/`. Use one shape per process, because a second shape fails while compiling its VAE graph on a new thread.
-
-```bash
-H3MK_FV_SRC=<checkout> modal run --detach baseline/fastvideo_modal.py::download
-H3MK_FV_SRC=<checkout> modal run --detach baseline/fastvideo_modal.py::go --run-id <id> --args "--shapes 1344x768"
-```
-
-### Performance Analysis
-
-We measured everything on one RTX PRO 6000 with 97,887 MiB of memory. Memory comes from `nvidia-smi` every 0.5 s. The first request compiles the VAE and takes about 4 minutes, so the times below are later requests, and those stayed within 1% of each other.
-
-This table shows the whole pipeline with every model on the GPU.
-
-| | 1344x768 | 832x480 |
-|---:|---:|---:|
-| Memory after loading | 58,275 MiB | 58,273 MiB |
-| Peak memory | 67,851 MiB | 62,797 MiB |
-| Text encoder | 0.09 s | 0.09 s |
-| DiT, 8 forwards | 25.9 s | 8.7 s |
-| Video decoder | 4.5 s | 1.9 s |
-| Audio decoder | 0.05 s | 0.05 s |
-| Whole request | 31.0 s | 11.0 s |
-
-From the table, the DiT is 84% of a 1344x768 request and the video decoder is 14%. The first request peaks at 68,385 MiB, which leaves 29,502 MiB free. Our kernels' buffers have to fit in that, and we have not measured them yet.
-
-In Milestone 1 we replaced the MLP half of every DiT block. The request went from 30.84 s to 29.10 s. FlashInfer's fused kernels account for 1.71 s of that, and running them as one launch adds 0.03 s. Details are in [Milestone 1](docs/milestones/m1.md).
-
-In Milestone 2 we ran the video decoder's blocks as eight fused kernels each. The decoder went from 4.45 s to 2.61 s at 1344x768 and from 1.89 s to 1.12 s at 832x480, and the 1344x768 request from 30.9 s to 29.0 s. Details are in [Milestone 2](docs/milestones/m2.md#video-decoder).
-
-In Milestone 3 we ran all 26 decoder blocks in one megakernel launch. Its output is as close to FastVideo's as the fused blocks', but the 1344x768 decoder takes 6.57 s against 3.14 s for the fused blocks. Each of our megakernel ops is slower than the kernel it replaces. Details are in [Milestone 3](docs/milestones/m3.md#video-decoder-in-one-launch).
-
-### Credits
-
-* [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) and [FastH3](https://huggingface.co/collections/FastVideo/fastvideo-fasth3) for the model weights
-* [FastVideo](https://github.com/hao-ai-lab/FastVideo) and [FlashInfer](https://github.com/flashinfer-ai/flashinfer) for the baseline
-* [LynnReal lightweight VAE](https://github.com/LynnReal-AI/LynnReal-Omni) and [Kijai's INT8 weights](https://huggingface.co/Kijai/MiniMax-H3-experimental) for the video decoder
+# Glossary
