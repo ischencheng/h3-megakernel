@@ -21,10 +21,9 @@ from instructions import GemmQkv
 from scheduler import assign_to_sms, tensorize_instructions
 
 EPS = 1e-5
-ALL_STAGES = ["norm1", "qkv", "pool", "quant", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
-OPCODES = dict(zip(ALL_STAGES, [3, 9, 5, 6, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
-# with the fused QKV epilogue there are no pool and quant ops; the checks keep its bf16 q, k, v (FUSE_POOL_QUANT only)
-STAGES = [st for st in ALL_STAGES if not (DitBlock.FUSED and st in ("pool", "quant"))]
+# the QKV epilogue pools and quantizes, so "qkv" also checks the pool and quant outputs
+STAGES = ["norm1", "qkv", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
+OPCODES = dict(zip(STAGES, [3, 9, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
 
 
 class FastVideoOps:
@@ -115,9 +114,8 @@ def check(stage, g, fv, x_mid):
         return {"packed": same(g.packed, packed), "scales": same(g.scales, scales)}
     if stage == "qkv":
         out = {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), fv.qkv(g.packed, g.scales))}
-        if DitBlock.FUSED:
-            out.update(check("pool", g, fv, x_mid))
-            out.update(check("quant", g, fv, x_mid))
+        out.update(check("pool", g, fv, x_mid))
+        out.update(check("quant", g, fv, x_mid))
         return out
     if stage == "pool":
         return {n: near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}
@@ -186,7 +184,7 @@ def run(mk, name, sizes):
     print(f"\n{name}: rows={fv.rows}  tiles={fv.tiles}  prefix={model.prefix}", flush=True)
     ok, x_mid = True, None
     fused = DitBlock.FUSED
-    DitBlock.FUSED = fused & GemmQkv.FUSE_POOL_QUANT  # keep the bf16 q, k, v to check them
+    DitBlock.FUSED = GemmQkv.FUSE_POOL_QUANT  # keep the bf16 q, k, v to check them
     for stage in STAGES:
         schedule = g = None  # free the last stage's buffers
         schedule = DitBlock.build(model, stop_after_op=stage)  # fresh zero buffers, so stale data cannot hide a missing wait
@@ -208,17 +206,16 @@ def run(mk, name, sizes):
     print(f"  end to end: rel_l2 of the block's update = {rel_l2(g.x.float() - model.x.float(), ref.float() - model.x.float()):.2e}")
 
     DitBlock.FUSED = fused  # time the schedule the model runs
-    if fused != fused & GemmQkv.FUSE_POOL_QUANT:
-        x_checked = g.x.clone()
-        schedule = g = None
-        schedule = DitBlock.build(model)
-        g = schedule.globs
-        tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
-        launch = lambda: mk.h3(*g.args())
-        launch()
-        torch.cuda.synchronize()
-        print(f"  production schedule (no bf16 q, k, v): x equal to the checked run: {torch.equal(g.x, x_checked)}")
-        ok &= torch.equal(g.x, x_checked)
+    x_checked = g.x.clone()
+    schedule = g = None
+    schedule = DitBlock.build(model)
+    g = schedule.globs
+    tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
+    launch = lambda: mk.h3(*g.args())
+    launch()
+    torch.cuda.synchronize()
+    print(f"  production schedule (no bf16 q, k, v): x equal to the checked run: {torch.equal(g.x, x_checked)}")
+    ok &= torch.equal(g.x, x_checked)
 
     def ours():
         g.x.copy_(model.x)  # x is updated in place, so start every launch from the same input

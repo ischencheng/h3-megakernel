@@ -38,7 +38,7 @@ def run(mk, tiles):
     packed = torch.zeros(rows, HEADS * D // 2, device="cuda", dtype=torch.uint8)
     scales = torch.zeros(blocks * (HEADS * D // 64), 512, device="cuda", dtype=torch.uint8)
     coarse = torch.softmax(scores, dim=-1) @ v_pooled  # VSA_SELECT computes the coarse branch now
-    globs = H3Globals(device=gate.device, attn_out=attn_out, gate=gate, vsa_scores=scores, vsa_coarse=coarse,
+    globs = H3Globals(device=gate.device, attn_out=attn_out, gate=gate, vsa_coarse=coarse,
                       o_packed=packed, o_scales=scales)
 
     gsf_bits = struct.unpack("i", struct.pack("f", gsf))[0]

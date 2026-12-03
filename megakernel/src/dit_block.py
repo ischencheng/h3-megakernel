@@ -11,8 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from instructions import (
-    AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
-    VsaSelect, VSA_K, VSA_Q, VSA_V,
+    AttnGate, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaSelect,
 )
 from scheduler import (
     LAYER_WORD, SIGNAL_SLOT_WORD, DAG_Node, ScheduleBuilder, assign_to_sms, tensorize_instructions,
@@ -20,9 +19,8 @@ from scheduler import (
 
 H, HEADS, D, FFN = 5376, 56, 128, 14336  # must match h3.cuh
 TILE = 128
-HEAD_GROUP = 8  # heads per VsaPool / AttnQuant instruction
+HEAD_GROUP = 8  # heads whose QKV tiles one select / attention slot waits on
 SELECT_BLOCKS = 8  # query blocks per VsaSelect instruction
-QKV = VSA_Q | VSA_K | VSA_V
 
 
 def f32_bits(x):
@@ -168,7 +166,9 @@ def block_weights(model: DitBlockModel) -> dict[str, Tensor]:
 
 
 class DitBlock(ScheduleBuilder):
-    FUSED = GemmQkv.FUSE_POOL_QUANT | GemmQkv.SKIP_QKV_STORE  # 0: separate pool and quant ops
+    # the QKV epilogue pools and quantizes q, k, v; SKIP_QKV_STORE drops their bf16 copy, which only the test reads
+    FUSED = GemmQkv.FUSE_POOL_QUANT | GemmQkv.SKIP_QKV_STORE
+
     @classmethod
     def make_globals(cls, model: DitBlockModel) -> DitBlockGlobals:
         rows, tiles = model.x.shape[0], model.tile_sizes.numel()
@@ -209,34 +209,17 @@ class DitBlock(ScheduleBuilder):
         rows, tiles = globs.x.shape[0], globs.k_pooled.shape[1]
         assert rows % TILE == 0 and (tiles + 1) // 2 == rows // TILE, f"{rows} rows do not hold {tiles} tiles"
         blocks = range(rows // TILE)
-        groups = range(0, HEADS, HEAD_GROUP)
+        hq = lambda c: ("hq", c % HEADS // HEAD_GROUP)  # q, k, v of a head group pooled and quantized
 
         # (stage, [(instruction, slot it waits on, slot it signals)])
-        if cls.FUSED:  # the QKV epilogue pools and quantizes, so select and attention wait on QKV per head group
-            hq = lambda c: ("hq", c % HEADS // HEAD_GROUP)
-            front = [
-                ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-                ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS]), cls.FUSED), ("norm1", r), hq(c))
-                         for r in blocks for c in range(4 * HEADS)]),
-                ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
-                             ("hq", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
-                            for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
-            ]
-        else:
-            front = [
-                ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-                ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS])), ("norm1", r), ("qkv", r))
-                         for r in blocks for c in range(4 * HEADS)]),
-                ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", t // 2), ("pool", h // HEAD_GROUP))
-                          for t in range(tiles) for h in groups]),
-                # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
-                ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", r), ("ready", h // HEAD_GROUP))
-                           for r in blocks for h in groups]),
-                ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
-                             ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
-                            for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
-            ]
-        stages = front + [
+        stages = [
+            ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
+            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS]), cls.FUSED), ("norm1", r), hq(c))
+                     for r in blocks for c in range(4 * HEADS)]),
+            # attention needs both the fp4 q / k / v and the block lists of its head, so select signals once both are in
+            ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
+                         ("hq", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
+                        for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
             ("sparse", [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP), ("sparse", r))
                         for h in range(HEADS) for r in blocks]),
             ("gate", [(AttnGate(r, h, f32_bits(p.gsf_out)), ("sparse", r), ("gate", r))

@@ -29,20 +29,6 @@ struct GemmT : megakernel::NoOp<config> {
         else return std::tie(g.packed, g.scales, g.w_packed, g.w_scales);
     }
 
-    // x + gate[index[row]] * C for one column pair (FastVideo _gated_residual); C rounded to bf16 like mm_fp4's output
-    template <typename globals>
-    static __device__ float2 gated_residual(const globals &g, megakernel::state<config> &s, int row, int col, float2 c) {
-        if (row >= g.x.rows()) return c; // pad rows past S, never stored
-        c = __bfloat1622float2(__float22bfloat162_rn(c));
-        const int t = g.adaln_index.raw_ptr[row];
-        const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
-        const float2 gate = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
-            g.adaln_table.raw_ptr + ((long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() + t) * g.adaln_table.cols() + gate_off + col));
-        const float2 x = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(
-            g.x.raw_ptr + (long long)row * HIDDEN_DIM + col));
-        return make_float2(x.x + gate.x * c.x, x.y + gate.y * c.y);
-    }
-
     // SwiGLU on this warp's 16 rows of a staged half: [value 64 | gate 64] -> value * gate * sigmoid(gate)
     // same math as minimax_h3_swiglu (FastVideo minimax_h3_fusions/swiglu.py): fp32 from the bf16 fc_in output, bf16 once
     static __device__ void swiglu(kittens::st_bf<64, 128> &out, kittens::rt_fl<16, 64> &act) {
@@ -416,7 +402,8 @@ struct GemmT : megakernel::NoOp<config> {
 
             // epilogue: scale by alpha, bf16, stage the 128x128 tile as two 64-row halves in the output page
             const float alpha = __int_as_float(s.instruction()[3]);
-            if constexpr (RESIDUAL) { // x + gate[index[row]] * bf16(C) in place over the prefetched x halves
+            // x + gate[index[row]] * C (FastVideo _gated_residual); C rounded to bf16 like mm_fp4's output
+            if constexpr (RESIDUAL) { // in place over the prefetched x halves
                 const int row0 = 128 * s.instruction()[1], col0 = 128 * s.instruction()[2] + wn + 2 * tid;
                 const kittens::bf16 *gates = g.adaln_table.raw_ptr + (long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() * g.adaln_table.cols() +
                                              s.instruction()[4] + col0; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2

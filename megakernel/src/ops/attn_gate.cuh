@@ -5,13 +5,11 @@
 #pragma once
 #include "../h3.cuh"
 #include "gemm.cuh"       // GemmFc1Op::fp4_quant
-#include "vsa_select.cuh" // tile limits
 
 struct AttnGateOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_ATTN_GATE;
     static constexpr int INPUT_PAGES = 4; // attn_out half 0, 1, gate half 0, 1
     static constexpr int IN_FULL = 0, OUT_FULL = 1; // semaphores
-    static constexpr int KEYS = VsaSelectOp::KEYS, MAX_CHUNKS = VsaSelectOp::MAX_CHUNKS; // key tiles = 32 lanes x 21
     static constexpr int O_CHUNKS = H3_ATTN_DIM / CHUNK_COLS; // 112 chunks per row tile of o_packed
 
     using half_t = kittens::st_bf<VSA_TILE, H3_HEAD_DIM>; // one tile of one head, 16 KB
@@ -65,7 +63,7 @@ struct AttnGateOp : megakernel::NoOp<config> {
             const int half = w / 4; // this warp's rows 16w..16w+15 are in tile 2 * block + half
             const int tiles = g.vsa_coarse.rows();
 
-            // the loader waited for the producers, so scores and v_pooled are only read after this
+            // the loader waited for the producers, so vsa_coarse is only read after this
             kittens::wait(s.semaphores()[IN_FULL], 0);
             const int work_pid = s.pid(INPUT_PAGES);
             s.wait_page_ready(work_pid);
