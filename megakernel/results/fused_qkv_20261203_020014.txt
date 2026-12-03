@@ -1,0 +1,153 @@
+
+===== dit_block_chain.py 1344x768 =====
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py:3641: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/moe_w4a16_kernel.py:2893: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:29: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:31: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:34: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:968: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:970: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:410: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  capacity = cutlass.utils.SmemAllocator.capacity_in_bytes() - cls.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:332: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:225: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  assert self.smem_bytes <= cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:259: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  > cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py:68: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  cutlass.utils.SmemAllocator.capacity_in_bytes() - Sm12xGemmConfig.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:376: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:447: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  epi_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2690: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py:120: DSLDeprecationWarning: cutlass.utils.smem_allocator.get_smem_capacity_in_bytes is deprecated; use cutlass.memory.get_smem_capacity_in_bytes instead. It will be removed in a future release.
+  _SMEM_CAPACITY_BYTES = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_rubin.py:218: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py:9: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DSLDeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.
+  from cutlass.base_dsl.arch import Arch
+INFO 12-03 06:56:24.513 [__init__.py:47] CUDA is available
+[1/2] /usr/local/cuda/bin/nvcc -MD -MF h3.cuda.o.d -DTORCH_EXTENSION_NAME=h3_mk -DTORCH_API_INCLUDE_EXTENSION_H -I/root/h3mk/megakernel/src -I/root/h3mk/megakernel/include -I/root/h3mk/ThunderKittens/include -I/FastVideo/fastvideo-kernel/include/cutlass/include -isystem /usr/local/lib/python3.12/site-packages/torch/include -isystem /usr/local/lib/python3.12/site-packages/torch/include/torch/csrc/api/include -isystem /usr/local/cuda/include -isystem /usr/local/include/python3.12 -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ --expt-relaxed-constexpr --compiler-options '-fPIC' -std=c++20 -O3 -DNDEBUG -DKITTENS_HOPPER -gencode=arch=compute_120a,code=sm_120a --expt-extended-lambda --expt-relaxed-constexpr -Xcompiler=-fno-strict-aliasing -Xcompiler=-Wno-psabi -c /root/h3mk/megakernel/src/h3.cu -o h3.cuda.o 
+/root/h3mk/megakernel/src/ops/attn_sparse.cuh(243): warning #177-D: variable "list_pos" was declared but never referenced
+                  const int list_pos = num_blocks - 1 - i;
+                            ^
+          detected during:
+            instantiation of "void megakernel::consumer::consumer_op_dispatcher<config, globals>::dispatcher<op>::run(const globals &, megakernel::state<config> &) [with config=config, globals=globals_t, op=AttnSparseOp]" at line 50 of /root/h3mk/megakernel/include/util.cuh
+            instantiation of "return_t megakernel::dispatch_op<op_dispatcher, op, ops...>::run<return_t,config,globals,args...>(int, const globals &, args &...) [with op_dispatcher=megakernel::consumer::consumer_op_dispatcher<config, globals_t>::dispatcher, op=AttnSparseOp, ops=<AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>, return_t=void, config=config, globals=globals_t, args=<megakernel::state<config>>]" at line 53 of /root/h3mk/megakernel/include/util.cuh
+            instantiation of "return_t megakernel::dispatch_op<op_dispatcher, op, ops...>::run<return_t,config,globals,args...>(int, const globals &, args &...) [with op_dispatcher=megakernel::consumer::consumer_op_dispatcher<config, globals_t>::dispatcher, op=VsaSelectOp, ops=<AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>, return_t=void, config=config, globals=globals_t, args=<megakernel::state<config>>]" at line 53 of /root/h3mk/megakernel/include/util.cuh
+            instantiation of "return_t megakernel::dispatch_op<op_dispatcher, op, ops...>::run<return_t,config,globals,args...>(int, const globals &, args &...) [with op_dispatcher=megakernel::consumer::consumer_op_dispatcher<config, globals_t>::dispatcher, op=AttnQuantOp, ops=<VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>, return_t=void, config=config, globals=globals_t, args=<megakernel::state<config>>]" at line 53 of /root/h3mk/megakernel/include/util.cuh
+            instantiation of "return_t megakernel::dispatch_op<op_dispatcher, op, ops...>::run<return_t,config,globals,args...>(int, const globals &, args &...) [with op_dispatcher=megakernel::consumer::consumer_op_dispatcher<config, globals_t>::dispatcher, op=VsaPoolOp, ops=<AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>, return_t=void, config=config, globals=globals_t, args=<megakernel::state<config>>]" at line 53 of /root/h3mk/megakernel/include/util.cuh
+            [ 7 instantiation contexts not shown ]
+            instantiation of "return_t megakernel::dispatch_op<op_dispatcher, op, ops...>::run<return_t,config,globals,args...>(int, const globals &, args &...) [with op_dispatcher=megakernel::consumer::consumer_op_dispatcher<config, globals_t>::dispatcher, op=megakernel::NoOp<config>, ops=<AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>, return_t=void, config=config, globals=globals_t, args=<megakernel::state<config>>]" at line 6 of /root/h3mk/megakernel/include/consumer.cuh
+            instantiation of "void megakernel::consumer::main_loop<config,globals,ops...>(const globals &, megakernel::state<config> &) [with config=config, globals=globals_t, ops=<megakernel::NoOp<config>, AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>]" at line 120 of /root/h3mk/megakernel/include/megakernel.cuh
+            instantiation of "void megakernel::mk_internal<config,globals,ops...>(const globals &) [with config=config, globals=globals_t, ops=<megakernel::NoOp<config>, AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>]" at line 162 of /root/h3mk/megakernel/include/megakernel.cuh
+            instantiation of "void megakernel::megakernel_wrapper<config, globals, ops...>::run(const globals &) [with config=config, globals=globals_t, ops=<AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>]" at line 170 of /root/h3mk/megakernel/include/megakernel.cuh
+            instantiation of "void megakernel::mk<config,globals,ops...>(globals) [with config=config, globals=globals_t, ops=<AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp, DecRowquantOp, DecGemmOp, DecAttnOp>]" 
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+[2/2] c++ h3.cuda.o -shared -lcuda -L/usr/local/lib/python3.12/site-packages/torch/lib -lc10 -lc10_cuda -ltorch_cpu -ltorch_cuda -ltorch -ltorch_python -L/usr/local/cuda/lib64 -lcudart -o h3_mk.so
+2026-12-03 06:57:05,764 - INFO - core.py:638 - flashinfer.jit: Building JIT module fp4_quantization_120f; this can take several minutes on first use.
+
+1344x768: rows=42752  tiles=668  prefix=8
+  norm1  ops=   334  packed=0.999999  scales=0.999999  PASS
+  qkv    ops= 75150  2026-12-03 06:58:04,591 - INFO - core.py:638 - flashinfer.jit: Building JIT module fp4_gemm_cutlass_sm120; this can take several minutes on first use.
+q=1.17596e-09  k=1.14226e-09  v=1.66288e-09  gate=0  q_fp4=1  q_sf=1  k_fp4=1  k_sf=1  v_fp4=1  v_sf=1  PASS
+  select ops= 77502  scores=2.46462e-07  lists=1  PASS
+  sparse ops= 96206  attn_out=2.27258e-05  PASS
+  gate   ops=114910  o_packed=1  o_scales=0.999999  PASS
+  out    ops=128938  update=0  PASS
+  norm2  ops=129272  packed=1  scales=1  PASS
+  fc1    ops=204088  ffn_packed=1  ffn_scales=1  PASS
+  fc2    ops=218116  update=0  PASS
+  end to end: rel_l2 of the block's update = 5.46e-02
+  production schedule (no bf16 q, k, v): x equal to the checked run: True
+
+  timeline of one launch, 62.875 ms. work / wait = average per SM; wait = consumers idle until the producers finish
+   stage     ops  first start  last end     work     wait  work %
+   norm1     334        0.004     0.883    0.773    0.000    1.2%
+     qkv   74816        0.475    11.883   10.888    0.001   17.3%
+  select    2352       11.775    12.529    0.618    0.076    1.0%
+  sparse   18704       12.368    38.810   25.813    0.000   41.1%
+    gate   18704       37.581    41.366    2.484    0.135    4.0%
+     out   14028       40.685    45.814    4.845    0.235    7.7%
+   norm2     334       44.829    46.212    0.575    0.011    0.9%
+     fc1   74816       45.451    56.879   10.555    0.005   16.8%
+     fc2   14028       56.201    62.875    6.767    0.000   10.8%
+   total                         62.875   63.316    0.462  100.7%   (rest: -0.904 ms between instructions and after an SM's last one)
+
+time per block (ms), FastVideo = the same ops one by one on the same padded rows (it runs the MLP without padding)
+      case      ours  fastvideo  speedup
+  1344x768    63.927     82.969    1.30x
+[exit 0, 202 s]
+
+===== dit_block_chain.py layers 3 =====
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py:3641: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/moe_w4a16_kernel.py:2893: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:29: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:31: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:34: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:968: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:970: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:410: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  capacity = cutlass.utils.SmemAllocator.capacity_in_bytes() - cls.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:332: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:225: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  assert self.smem_bytes <= cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:259: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  > cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py:68: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  cutlass.utils.SmemAllocator.capacity_in_bytes() - Sm12xGemmConfig.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:376: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:447: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  epi_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2690: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py:120: DSLDeprecationWarning: cutlass.utils.smem_allocator.get_smem_capacity_in_bytes is deprecated; use cutlass.memory.get_smem_capacity_in_bytes instead. It will be removed in a future release.
+  _SMEM_CAPACITY_BYTES = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_rubin.py:218: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py:9: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DSLDeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.
+  from cutlass.base_dsl.arch import Arch
+INFO 12-03 06:59:44.028 [__init__.py:47] CUDA is available
+ninja: no work to do.
+
+3 layers in one launch, 3483 instructions per SM
+  x differs in 0 of 229834752 values  PASS
+  one launch 191.728 ms, 3 launches 192.205 ms
+[exit 0, 240 s]

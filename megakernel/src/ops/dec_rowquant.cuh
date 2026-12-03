@@ -158,32 +158,95 @@ struct DecRowquantOp : megakernel::NoOp<config> {
     }
 
     // instruction: [opcode, first row, rows, source, block, eps bits]
-    // warpgroup wg takes rows 4 wg .. +3 of every 8, or every other row of the 8192-wide swiglu output
+    // the loader streams 16 KB units of rows through the pages (2 fp32 residual rows, 4 fp16 attention rows or
+    // 1 fp16 swiglu row); warpgroup wg takes units wg, wg + 2, ...
+    static constexpr int PAGES = config::NUM_PAGES, FULL = 0, EMPTY = PAGES;
+    __device__ static inline int row_bytes(int src) { return src == H ? DEC_FFN * 2 : src == O ? DEC_HIDDEN * 2 : DEC_HIDDEN * 4; }
+    __device__ static inline int unit_rows(int src) { return config::PAGE_SIZE / row_bytes(src); }
+    template <typename globals>
+    __device__ static inline int end_row(const globals &g, const int *ins) {
+        const int src = ins[3];
+        const int total = src == O ? g.dec_o.batch() * g.dec_o.depth() : src == H ? g.dec_h.rows() : g.dec_x.rows();
+        return min(ins[1] + ins[2], total);
+    }
+    template <typename globals>
+    __device__ static inline int units(const globals &g, const int *ins) {
+        const int rows = end_row(g, ins) - ins[1], u = unit_rows(ins[3]);
+        return rows > 0 ? (rows + u - 1) / u : 0;
+    }
+
+    struct controller {
+        template <typename globals>
+        static __device__ int release_lid(const globals &g, typename config::instruction_t &instruction, int &query) {
+            return (units(g, instruction) + query) % PAGES; // pages in the order of their last unit
+        }
+        template <typename globals>
+        static __device__ int init_semaphores(const globals &g, megakernel::state<config> &s) {
+            #pragma unroll
+            for (int i = 0; i < PAGES; ++i) {
+                kittens::init_semaphore(s.semaphores()[FULL + i], 1);
+                kittens::init_semaphore(s.semaphores()[EMPTY + i], 4); // the warpgroup that read it
+            }
+            return 2 * PAGES;
+        }
+    };
+
+    struct loader {
+        template <typename globals>
+        static __device__ void run(const globals &g, megakernel::state<config> &s) {
+            if (kittens::laneid() != 0) return;
+            const int *ins = s.instruction();
+            wait_for_producers(g, s);
+            const int src = ins[3], n = units(g, ins), end = end_row(g, ins), u_rows = unit_rows(src), bytes = row_bytes(src);
+            const uint8_t *base = src == H ? reinterpret_cast<const uint8_t *>(g.dec_h.raw_ptr)
+                                : src == O ? reinterpret_cast<const uint8_t *>(g.dec_o.raw_ptr)
+                                           : reinterpret_cast<const uint8_t *>(g.dec_x.raw_ptr);
+            for (int u = n; u < PAGES; ++u) { // pages no unit uses
+                const int pid = s.pid(u);
+                s.wait_page_ready(pid);
+                s.finish_page(pid, config::NUM_CONSUMER_WARPS);
+            }
+            for (int u = 0; u < n; ++u) {
+                const int slot = u % PAGES, pid = s.pid(slot), row0 = ins[1] + u * u_rows;
+                if (u < PAGES) s.wait_page_ready(pid);
+                else kittens::wait(s.semaphores()[EMPTY + slot], (u / PAGES - 1) & 1);
+                const uint32_t size = min(u_rows, end - row0) * bytes;
+                kittens::tma::expect_bytes(s.semaphores()[FULL + slot], size);
+                asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                             :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[pid].data))), "l"(base + (size_t)row0 * bytes),
+                                "r"(size), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s.semaphores()[FULL + slot])))
+                             : "memory");
+            }
+        }
+    };
+
     struct consumer {
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int *ins = s.instruction();
-            consumers_wait_for_producers(g, s);
             const int wg = kittens::warpid() / 4, src = ins[3], block = ins[4];
-            const int total = src == O ? g.dec_o.batch() * g.dec_o.depth() : src == H ? g.dec_h.rows() : g.dec_x.rows();
-            const int end = min(ins[1] + ins[2], total);
+            const int n = units(g, ins), end = end_row(g, ins), u_rows = unit_rows(src);
             const float eps = __int_as_float(ins[5]);
             float *red = reinterpret_cast<float *>(s.scratch()) + 32 * wg; // 4 rows of sums, then of maxes
             int8_t *a = reinterpret_cast<int8_t *>(g.dec_a.raw_ptr), *a_ffn = reinterpret_cast<int8_t *>(g.dec_a_ffn.raw_ptr);
-            if (src == H) {
-                for (int r = ins[1] + wg; r < end; r += 2)
-                    rows<__half, DEC_FFN, false, 1>(reinterpret_cast<const __half *>(g.dec_h.raw_ptr) + (size_t)r * DEC_FFN, nullptr, 0.f,
+            for (int u = wg; u < n; u += 2) {
+                const int slot = u % PAGES, pid = s.pid(slot), r = ins[1] + u * u_rows, live = end - r;
+                kittens::wait(s.semaphores()[FULL + slot], (u / PAGES) & 1); // the loader waited for the producers
+                const void *page = s.pages[pid].data;
+                const size_t at = (size_t)r * DEC_HIDDEN;
+                if (src == H)
+                    rows<__half, DEC_FFN, false, 1>(reinterpret_cast<const __half *>(page), nullptr, 0.f,
                                                     a_ffn + (size_t)r * DEC_FFN, g.dec_s_ffn.raw_ptr + r, 1, red, wg);
-            } else {
-                for (int r = ins[1] + 4 * wg; r < end; r += 8) {
-                    const size_t at = (size_t)r * DEC_HIDDEN;
-                    if (src == O)
-                        rows<__half, DEC_HIDDEN, false, 4>(reinterpret_cast<const __half *>(g.dec_o.raw_ptr) + at, nullptr, 0.f,
-                                                           a + at, g.dec_s.raw_ptr + r, end - r, red, wg);
-                    else
-                        rows<float, DEC_HIDDEN, true, 4>(g.dec_x.raw_ptr + at, g.dec_norm.raw_ptr + (size_t)(2 * block + (src == X_NORM2)) * DEC_HIDDEN,
-                                                         eps, a + at, g.dec_s.raw_ptr + r, end - r, red, wg);
-                }
+                else if (src == O)
+                    rows<__half, DEC_HIDDEN, false, 4>(reinterpret_cast<const __half *>(page), nullptr, 0.f,
+                                                       a + at, g.dec_s.raw_ptr + r, live, red, wg);
+                else
+                    rows<float, DEC_HIDDEN, true, 2>(reinterpret_cast<const float *>(page), g.dec_norm.raw_ptr + (size_t)(2 * block + (src == X_NORM2)) * DEC_HIDDEN,
+                                                     eps, a + at, g.dec_s.raw_ptr + r, live, red, wg);
+                fence_reads_before_tma();
+                __syncwarp();
+                kittens::warp::arrive(s.semaphores()[EMPTY + slot]);
+                if (u >= n - PAGES) s.warp_finish_page(pid, 2); // this warpgroup's 4 warps release it for all 8
             }
             __threadfence(); // every consumer thread's global writes come before the release
             consumers_signal_done(g, s);

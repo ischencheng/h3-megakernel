@@ -62,6 +62,12 @@ def run(mk, rows):
     err = ((delta - ref_delta).abs().max() / ref_delta.abs().max()).item()
     ok = err < 1e-2
     print(f"rows={rows:5d}  tiles={len(nodes):6d}  max_err/max_update={err:.2e}  {'PASS' if ok else 'FAIL'}")
+    if not ok:  # where the wrong values are
+        bad = (delta - ref_delta).abs() > 1e-2 * ref_delta.abs().max()
+        half = (torch.arange(rows, device="cuda") % TILE) // 64
+        print(f"  bad: {bad.float().mean().item():.3f} of values, half 0 {bad[half == 0].float().mean().item():.3f}, "
+              f"half 1 {bad[half == 1].float().mean().item():.3f}, unchanged {(x_ours == x)[bad].float().mean().item():.3f}, "
+              f"by col%128 {[round(v, 2) for v in bad.view(rows, -1, TILE).float().mean((0, 1)).view(-1, 16).mean(1).tolist()]}")
     print_timings(globs, GemmOut)  # from the first launch, before the timing loops overwrite globs.timings
 
     timing = {"rows": rows, "ours": gpu_ms(run_mk), "auto": gpu_ms(lambda: fastvideo("auto")),

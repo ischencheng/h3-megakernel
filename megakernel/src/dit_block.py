@@ -168,6 +168,7 @@ def block_weights(model: DitBlockModel) -> dict[str, Tensor]:
 
 
 class DitBlock(ScheduleBuilder):
+    FUSED = GemmQkv.FUSE_POOL_QUANT | GemmQkv.SKIP_QKV_STORE  # 0: separate pool and quant ops
     @classmethod
     def make_globals(cls, model: DitBlockModel) -> DitBlockGlobals:
         rows, tiles = model.x.shape[0], model.tile_sizes.numel()
@@ -194,6 +195,7 @@ class DitBlock(ScheduleBuilder):
             attn_vt=v_fp4, attn_vt_scales=v_sf.view(-1, 512),
             q2k_idx=zeros(HEADS, blocks, blocks, dtype=i32), q2k_num=zeros(HEADS, blocks, dtype=i32),
             q2k_quad=zeros(HEADS, blocks, blocks), vsa_scores=zeros(HEADS, tiles, tiles, dtype=f32_t),
+            vsa_coarse=zeros(HEADS, tiles, D, dtype=f32_t),
             attn_out=zeros(HEADS, rows, D, dtype=bf16),
             o_packed=zeros(rows, HEADS * D // 2), o_scales=zeros(blocks * (HEADS * D // 64), 512),
             ffn_packed=zeros(rows, FFN // 2), ffn_scales=zeros(blocks * (FFN // 64), 512))
@@ -210,18 +212,31 @@ class DitBlock(ScheduleBuilder):
         groups = range(0, HEADS, HEAD_GROUP)
 
         # (stage, [(instruction, slot it waits on, slot it signals)])
-        stages = [
-            ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS])), ("norm1", r), ("qkv", r))
-                     for r in blocks for c in range(4 * HEADS)]),
-            ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", t // 2), ("pool", h // HEAD_GROUP))
-                      for t in range(tiles) for h in groups]),
-            # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
-            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", r), ("ready", h // HEAD_GROUP))
-                       for r in blocks for h in groups]),
-            ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
-                         ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
-                        for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
+        if cls.FUSED:  # the QKV epilogue pools and quantizes, so select and attention wait on QKV per head group
+            hq = lambda c: ("hq", c % HEADS // HEAD_GROUP)
+            front = [
+                ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
+                ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS]), cls.FUSED), ("norm1", r), hq(c))
+                         for r in blocks for c in range(4 * HEADS)]),
+                ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
+                             ("hq", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
+                            for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
+            ]
+        else:
+            front = [
+                ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
+                ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS])), ("norm1", r), ("qkv", r))
+                         for r in blocks for c in range(4 * HEADS)]),
+                ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", t // 2), ("pool", h // HEAD_GROUP))
+                          for t in range(tiles) for h in groups]),
+                # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
+                ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", r), ("ready", h // HEAD_GROUP))
+                           for r in blocks for h in groups]),
+                ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
+                             ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
+                            for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
+            ]
+        stages = front + [
             ("sparse", [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP), ("sparse", r))
                         for h in range(HEADS) for r in blocks]),
             ("gate", [(AttnGate(r, h, f32_bits(p.gsf_out)), ("sparse", r), ("gate", r))
@@ -252,7 +267,7 @@ class DitBlock(ScheduleBuilder):
         return nodes, DAG_Node(NoOp(), stage_nodes)
 
 
-def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
+def build_layers(models: list[DitBlockModel], timings: bool = True) -> DitBlockGlobals:
     """One launch that runs len(models) blocks in a row on models[0]'s inputs.
     Builds the instructions of one block, then copies them per layer and overwrites what differs"""
     schedule = DitBlock.build(models[0])
@@ -288,6 +303,7 @@ def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
             ins[..., word][mask] = f32_bits(value)
         layers.append(ins)
     g.instructions = torch.cat(layers, dim=1)
-    g.timings = torch.zeros(*g.instructions.shape[:2], g.timings.shape[-1], dtype=torch.int32, device=base.device)
+    g.timings = torch.zeros(g.instructions.shape[0], g.instructions.shape[1] if timings else 1, g.timings.shape[-1],
+                            dtype=torch.int32, device=base.device)  # 1 row: record nothing past the first instruction
     g.barriers = torch.zeros(len(models) * slots + 1, dtype=torch.int32, device=base.device)
     return g

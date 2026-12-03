@@ -75,7 +75,7 @@ def main():
                         help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
                              "mlp_one_launch (mlp_swap.py), fastvideo, fused, megakernel (vae_swap.py) "
                              "or fastvideo, megakernel (dit_swap.py)")
-    parser.add_argument("--swap", choices=("mlp", "vae", "dit"), default="mlp",
+    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "full"), default="mlp",
                         help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py), "
                              "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py)")
     parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
@@ -130,6 +130,10 @@ def main():
         import vae_swap
 
         swap = vae_swap.VaeSwap()
+    elif args.arms and args.swap == "full":
+        import full_swap
+
+        swap = full_swap.FullSwap()
     elif args.arms and args.swap == "dit":
         import dit_swap
 
