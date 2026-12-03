@@ -10,7 +10,6 @@ namespace controller {
 template <typename config, typename globals>
 __device__ void inline store_timings(int *timings, int instruction_index,
                                      const globals &g) {
-    if (instruction_index >= g.timings.rows()) return; // a short timings tensor drops the rest, to save memory
     constexpr int bytes = config::TIMING_WIDTH * sizeof(int);
     uint32_t src_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(timings));
     uint64_t dst_ptr = (uint64_t)(&g.timings[kittens::coord<>{
@@ -27,7 +26,7 @@ template <typename config, typename globals>
 __device__ void inline store_timings_and_reset(int *timings,
                                                int instruction_index,
                                                const globals &g) {
-    if (kittens::laneid() == 0) {
+    if (kittens::laneid() == 0 && instruction_index < g.timings.rows()) { // a short timings tensor records the first instructions only
         store_timings<config, globals>(timings, instruction_index, g);
         kittens::tma::store_async_read_wait();
 #ifdef KITTENS_BLACKWELL

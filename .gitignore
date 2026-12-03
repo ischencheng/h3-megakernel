@@ -4,3 +4,4 @@ __pycache__/
 *.ncu-rep
 *.nsys-rep
 build/
+megakernel/results/

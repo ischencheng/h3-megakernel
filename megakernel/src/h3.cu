@@ -77,6 +77,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::q2k_num,
         &globals_t::q2k_quad,
         &globals_t::vsa_scores,
+        &globals_t::vsa_coarse,
         &globals_t::attn_q,
         &globals_t::attn_q_scales,
         &globals_t::attn_k,

@@ -11,8 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from instructions import (
-    AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
-    VsaSelect, VSA_K, VSA_Q, VSA_V,
+    AttnGate, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaSelect,
 )
 from scheduler import (
     LAYER_WORD, SIGNAL_SLOT_WORD, DAG_Node, ScheduleBuilder, assign_to_sms, tensorize_instructions,
@@ -20,9 +19,8 @@ from scheduler import (
 
 H, HEADS, D, FFN = 5376, 56, 128, 14336  # must match h3.cuh
 TILE = 128
-HEAD_GROUP = 8  # heads per VsaPool / AttnQuant instruction
+HEAD_GROUP = 8  # heads whose QKV tiles one select / attention slot waits on
 SELECT_BLOCKS = 8  # query blocks per VsaSelect instruction
-QKV = VSA_Q | VSA_K | VSA_V
 
 
 def f32_bits(x):
@@ -168,6 +166,9 @@ def block_weights(model: DitBlockModel) -> dict[str, Tensor]:
 
 
 class DitBlock(ScheduleBuilder):
+    # the QKV epilogue pools and quantizes q, k, v; SKIP_QKV_STORE drops their bf16 copy, which only the test reads
+    FUSED = GemmQkv.FUSE_POOL_QUANT | GemmQkv.SKIP_QKV_STORE
+
     @classmethod
     def make_globals(cls, model: DitBlockModel) -> DitBlockGlobals:
         rows, tiles = model.x.shape[0], model.tile_sizes.numel()
@@ -194,6 +195,7 @@ class DitBlock(ScheduleBuilder):
             attn_vt=v_fp4, attn_vt_scales=v_sf.view(-1, 512),
             q2k_idx=zeros(HEADS, blocks, blocks, dtype=i32), q2k_num=zeros(HEADS, blocks, dtype=i32),
             q2k_quad=zeros(HEADS, blocks, blocks), vsa_scores=zeros(HEADS, tiles, tiles, dtype=f32_t),
+            vsa_coarse=zeros(HEADS, tiles, D, dtype=f32_t),
             attn_out=zeros(HEADS, rows, D, dtype=bf16),
             o_packed=zeros(rows, HEADS * D // 2), o_scales=zeros(blocks * (HEADS * D // 64), 512),
             ffn_packed=zeros(rows, FFN // 2), ffn_scales=zeros(blocks * (FFN // 64), 512))
@@ -207,20 +209,16 @@ class DitBlock(ScheduleBuilder):
         rows, tiles = globs.x.shape[0], globs.k_pooled.shape[1]
         assert rows % TILE == 0 and (tiles + 1) // 2 == rows // TILE, f"{rows} rows do not hold {tiles} tiles"
         blocks = range(rows // TILE)
-        groups = range(0, HEADS, HEAD_GROUP)
+        hq = lambda c: ("hq", c % HEADS // HEAD_GROUP)  # q, k, v of a head group pooled and quantized
 
         # (stage, [(instruction, slot it waits on, slot it signals)])
         stages = [
             ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS])), ("norm1", r), ("qkv", r))
+            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS]), cls.FUSED), ("norm1", r), hq(c))
                      for r in blocks for c in range(4 * HEADS)]),
-            ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", t // 2), ("pool", h // HEAD_GROUP))
-                      for t in range(tiles) for h in groups]),
-            # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
-            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", r), ("ready", h // HEAD_GROUP))
-                       for r in blocks for h in groups]),
+            # attention needs both the fp4 q / k / v and the block lists of its head, so select signals once both are in
             ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
-                         ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
+                         ("hq", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
                         for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
             ("sparse", [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP), ("sparse", r))
                         for h in range(HEADS) for r in blocks]),
@@ -289,7 +287,7 @@ def build_layers(models: list[DitBlockModel], timings: bool = True) -> DitBlockG
             ins[..., word][mask] = f32_bits(value)
         layers.append(ins)
     g.instructions = torch.cat(layers, dim=1)
-    sms, rows = g.instructions.shape[:2]
-    g.timings = torch.zeros(sms, rows if timings else 1, g.timings.shape[-1], dtype=torch.int32, device=base.device)
+    g.timings = torch.zeros(g.instructions.shape[0], g.instructions.shape[1] if timings else 1, g.timings.shape[-1],
+                            dtype=torch.int32, device=base.device)  # 1 row: record nothing past the first instruction
     g.barriers = torch.zeros(len(models) * slots + 1, dtype=torch.int32, device=base.device)
     return g

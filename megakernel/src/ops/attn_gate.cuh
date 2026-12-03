@@ -1,16 +1,15 @@
-// coarse attention branch + NVFP4 quantize: o = attn_out + gate * (softmax(vsa_scores) @ v_pooled)[tile]
+// coarse attention branch + NVFP4 quantize: o = attn_out + gate * (softmax(vsa_scores) @ v_pooled)[tile],
+// the coarse output computed by VSA_SELECT
 // sits between ATTN_SPARSE and GEMM_OUT, same math as vsa_fp4_attention (FastVideo minimax_h3_vsa_fp4.py:419-441)
 
 #pragma once
 #include "../h3.cuh"
 #include "gemm.cuh"       // GemmFc1Op::fp4_quant
-#include "vsa_select.cuh" // tile limits
 
 struct AttnGateOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_ATTN_GATE;
     static constexpr int INPUT_PAGES = 4; // attn_out half 0, 1, gate half 0, 1
     static constexpr int IN_FULL = 0, OUT_FULL = 1; // semaphores
-    static constexpr int KEYS = VsaSelectOp::KEYS, MAX_CHUNKS = VsaSelectOp::MAX_CHUNKS; // key tiles = 32 lanes x 21
     static constexpr int O_CHUNKS = H3_ATTN_DIM / CHUNK_COLS; // 112 chunks per row tile of o_packed
 
     using half_t = kittens::st_bf<VSA_TILE, H3_HEAD_DIM>; // one tile of one head, 16 KB
@@ -20,7 +19,6 @@ struct AttnGateOp : megakernel::NoOp<config> {
         kittens::st_fp8e4m3<128, CHUNK_COLS / 2> packed[2]; // output chunks: head cols 0-63, 64-127
         kittens::sv_bf<256> scales[2];                      // 512 B of e4m3 per chunk
         kittens::sv_bf<H3_HEAD_DIM> coarse[2];              // coarse attention output of the two tiles
-        float probs[2][KEYS * MAX_CHUNKS];                  // softmax over every key tile
     };
     static_assert(sizeof(work_t) <= config::PAGE_SIZE);
 
@@ -58,48 +56,24 @@ struct AttnGateOp : megakernel::NoOp<config> {
     };
 
     struct consumer {
-        // softmax of one query tile's scores over every key tile, one warp per query tile
-        template <typename globals>
-        static __device__ void softmax(const globals &g, int head, int tile, float *probs) {
-            const int tiles = g.vsa_scores.rows(), lane = kittens::laneid();
-            const float *scores = g.vsa_scores.raw_ptr + ((size_t)head * tiles + tile) * tiles;
-            kittens::rv<float, KEYS * MAX_CHUNKS, kittens::naive_l> x; // x[c][0] is key tile 32 c + lane
-            #pragma unroll
-            for (int c = 0; c < MAX_CHUNKS; ++c) {
-                const int col = KEYS * c + lane;
-                x[c][0] = col < tiles ? scores[col] : -INFINITY; // slots past the last tile get probability 0
-            }
-            kittens::warp::sub(x, x, kittens::warp::max(x));
-            kittens::warp::exp(x, x);
-            kittens::warp::mul(x, x, 1.f / kittens::warp::sum(x));
-            #pragma unroll
-            for (int c = 0; c < MAX_CHUNKS; ++c) probs[KEYS * c + lane] = x[c][0];
-        }
-
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int w = kittens::warpid(), lane = kittens::laneid();
             const int block = s.instruction()[1], head = s.instruction()[2];
             const int half = w / 4; // this warp's rows 16w..16w+15 are in tile 2 * block + half
-            const int tiles = g.vsa_scores.rows();
+            const int tiles = g.vsa_coarse.rows();
 
-            // the loader waited for the producers, so scores and v_pooled are only read after this
+            // the loader waited for the producers, so vsa_coarse is only read after this
             kittens::wait(s.semaphores()[IN_FULL], 0);
             const int work_pid = s.pid(INPUT_PAGES);
             s.wait_page_ready(work_pid);
             auto &work = *reinterpret_cast<work_t *>(s.pages[work_pid].data);
 
-            if (w < 2 && 2 * block + w < tiles) softmax(g, head, 2 * block + w, work.probs[w]);
-            kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
-
-            // coarse[half] = probs @ v_pooled, each thread owns one channel of one tile
+            // coarse[half] = softmax(scores) @ v_pooled, from VSA_SELECT; each thread owns one channel of one tile
             const int ch = 32 * (w % 4) + lane;
             float acc = 0.f;
-            if (2 * block + half < tiles) { // an odd tile count leaves the last half empty
-                const float *v = g.v_pooled.raw_ptr + (size_t)head * tiles * H3_HEAD_DIM + ch;
-                #pragma unroll 8
-                for (int t = 0; t < tiles; ++t) acc = fmaf(work.probs[half][t], v[t * H3_HEAD_DIM], acc);
-            }
+            if (2 * block + half < tiles) // an odd tile count leaves the last half empty
+                acc = __ldcg(g.vsa_coarse.raw_ptr + ((size_t)head * tiles + 2 * block + half) * H3_HEAD_DIM + ch);
             work.coarse[half].data[ch] = __float2bfloat16(acc); // FastVideo rounds it to bf16 too
             kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
 

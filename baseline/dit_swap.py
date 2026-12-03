@@ -10,8 +10,6 @@ import torch.nn.functional as F
 from fastvideo.layers.quantization.nvfp4_config import H3_NVFP4_DIT_INPUT_SF_NAME
 from fastvideo.models.dits import minimax_h3
 
-from harness import check
-
 sys.path.insert(0, "/root/h3mk/megakernel/src" if Path("/root/h3mk").exists()
                 else str(Path(__file__).resolve().parents[1] / "megakernel" / "src"))
 from build import build
@@ -27,6 +25,16 @@ def linear(l):
     input_gsf = getattr(l, H3_NVFP4_DIT_INPUT_SF_NAME, None)  # only fc_in and fc_out are calibrated
     return Nvfp4Linear(l._nvfp4_weight.view(torch.uint8), l._nvfp4_weight_scale.view(torch.uint8).reshape(-1, 512),
                        1.0 / float(l._nvfp4_alpha), 1.0 if input_gsf is None else float(input_gsf))
+
+
+def rel_l2(a, b):
+    a, b = a.float().reshape(-1), b.float().reshape(-1)
+    return ((a - b).norm() / b.norm()).item()
+
+
+def nudge(x):  # one bf16 ulp up on every element: FastVideo's own sensitivity, the noise floor of the checks
+    bits = x.to(bf16).view(torch.int16)
+    return (bits + torch.where(bits >= 0, 1, -1).to(torch.int16)).view(bf16).to(x.dtype)
 
 
 # when each stage of each block started and ended in the last launch, and what the SMs spent on it (per SM), in cycles of
@@ -53,6 +61,8 @@ def stage_cycles(g, layers):
         end = ends[:, l * n:(l + 1) * n]
         for (code, norm2), name in stages.items():
             mask = (op == code) & ((op == 3) & second == bool(norm2))
+            if not mask.any():  # pool and quant run inside qkv
+                continue
             rows.append({"block": l, "stage": name, "ops": int(mask.sum()), "start_cycle": (end - work)[mask].min().item(),
                          "end_cycle": (end + store)[mask].max().item(), "work_cycles": work[mask].sum().item() / sms,
                          "wait_cycles": wait[mask].sum().item() / sms})
@@ -61,10 +71,11 @@ def stage_cycles(g, layers):
 
 class DitSwap:
 
-    def __init__(self, timings=False):  # compare needs the timings
+    def __init__(self, check=True, timings=False):  # compare needs the timings, 6 GB
         self.mk, self.timings = build(verbose=False), timings
         self.blocks = self.g = self.key = None
         self.build_s = 0.0
+        self.check_on, self.checked, self.checks, self.check_s = check, set(), [], 0.0
         self.set_arm("fastvideo")
         swap = self
 
@@ -78,7 +89,7 @@ class DitSwap:
 
     def set_arm(self, arm):
         assert arm in ARMS, arm
-        self.arm, self.events, self.compared = arm, [], None
+        self.arm, self.events, self.checks, self.check_s, self.compared = arm, [], [], 0.0, None
 
     # the globals that change every step, in tile order
     def inputs(self, meta, x, temb, adaln_indices, rotary_emb):
@@ -94,7 +105,7 @@ class DitSwap:
     def build(self, meta, inputs):
         assert meta.exempt and not meta.dense_layers and not meta.pad_tokens
         shared = {k: v for k, v in inputs.items() if k != "adaln_table"}
-        self.g = build_layers([
+        self.g = build_layers(timings=self.timings, models=[
             DitBlockModel(linears={**{n: linear(getattr(b.attn, n)) for n in ("to_q", "to_k", "to_v", "to_gate_compress", "to_out")},
                                    "fc_in": linear(b.ff.fc_in), "fc_out": linear(b.ff.fc_out)},
                           norm1=b.norm1.weight.to(bf16), norm2=b.norm2.weight.to(bf16),
@@ -102,7 +113,7 @@ class DitSwap:
                           adaln_table=inputs["adaln_table"][i], tile_sizes=meta.variable_block_sizes,
                           prefix=meta.num_prefix_tiles, video_spans=meta.video_tile_spans,
                           sparsity=float(meta.VSA_sparsity), **shared)
-            for i, b in enumerate(self.blocks)], self.timings)
+            for i, b in enumerate(self.blocks)])
 
     @torch.no_grad()
     def block(self, module, x, temb, adaln_indices, rotary_emb, seq_len):
@@ -121,45 +132,74 @@ class DitSwap:
             return _BLOCK(module, x, temb, adaln_indices, rotary_emb, seq_len)
         if not first:
             return x
-        inputs = (x, temb, adaln_indices, rotary_emb)
-        if self.arm == "megakernel":
-            return self.launch(meta, *inputs)
-        # nsys records only this; the syncs make each nvtx range as long as its gpu work
-        torch.cuda.synchronize()
-        torch.cuda.cudart().cudaProfilerStart()
+        if self.arm == "compare":
+            return self.compare(meta, x, temb, adaln_indices, rotary_emb, seq_len)
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        out = self.launch(meta, x, temb, adaln_indices, rotary_emb)
+        end.record()
+        self.events.append((start, end))
+        if self.check_on and self.arm not in self.checked and len(self.events) == 2:  # the second step: not pure noise
+            self.checked.add(self.arm)
+            self.check(meta, out, x, temb, adaln_indices, rotary_emb, seq_len)
+        return out
+
+    # fastvideo's 50 blocks, then ours, on the same input; nsys records only this
+    def compare(self, meta, x, temb, adaln_indices, rotary_emb, seq_len):
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+        torch.cuda.synchronize()  # the syncs make each nvtx range as long as its gpu work
+        torch.cuda.cudart().cudaProfilerStart()
         with torch.cuda.nvtx.range("fastvideo: 50 blocks"):
-            start.record()
+            events[0].record()
             theirs = x
             for b in self.blocks:
                 theirs = _BLOCK(b, theirs, temb, adaln_indices, rotary_emb, seq_len)
-            end.record()
+            events[1].record()
             torch.cuda.synchronize()
         with torch.cuda.nvtx.range("megakernel: 50 blocks"):
-            ours = self.launch(meta, *inputs)
+            events[2].record()
+            ours = self.launch(meta, x, temb, adaln_indices, rotary_emb)
+            events[3].record()
             torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
-        self.compared = {"fastvideo_ms": start.elapsed_time(end),
-                         "megakernel_ms": self.events[-1][0].elapsed_time(self.events[-1][1]),
-                         "update_vs_fastvideo": check.error_stats(ours.float() - x.float(), theirs.float() - x.float())}
+        self.compared = {"fastvideo_ms": events[0].elapsed_time(events[1]), "megakernel_ms": events[2].elapsed_time(events[3]),
+                         "update_rel_l2": rel_l2(ours - x, theirs - x)}
         print("dit compare, 50 blocks of step 1:", self.compared, flush=True)
         self.compared["megakernel_cycles"] = stage_cycles(self.g, len(self.blocks))
         return theirs
 
-    # all blocks in one launch, packed order in and out
-    def launch(self, meta, x, temb, adaln_indices, rotary_emb):
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
+    def launch(self, meta, x, temb, adaln_indices, rotary_emb, layers=None):
         for name, t in self.inputs(meta, x, temb, adaln_indices, rotary_emb).items():
             setattr(self.g, name, t)
+        if layers is not None:  # the first layers only: every layer's instructions are the same length per SM
+            full = self.g.instructions, self.g.timings
+            n = full[0].shape[1] // len(self.blocks) * layers
+            self.g.instructions, self.g.timings = full[0][:, :n].contiguous(), full[1][:, :n].contiguous()
         self.mk.h3(*self.g.args(), stream=torch.cuda.current_stream())
-        out = self.g.x.index_select(0, meta.untile_combined_index)[None].to(x.dtype)  # back to packed order, without the pads
-        end.record()
-        self.events.append((start, end))
-        return out
+        if layers is not None:
+            self.g.instructions, self.g.timings = full
+        return self.g.x.index_select(0, meta.untile_combined_index)[None].to(x.dtype)  # back to packed order, without the pads
+
+    # ours against FastVideo's blocks on the same input, next to FastVideo against itself on a 1-ulp nudged input
+    @torch.no_grad()
+    def check(self, meta, out, x, temb, adaln_indices, rotary_emb, seq_len):
+        torch.cuda.synchronize()
+        t0 = time.time()
+        run = lambda inp, n: functools.reduce(
+            lambda h, b: _BLOCK(b, h, temb, adaln_indices, rotary_emb, seq_len), self.blocks[:n], inp)
+        row = {"step": len(self.events) - 1}
+        for n in (1, 2, len(self.blocks)):
+            ours = out if n == len(self.blocks) else self.launch(meta, x, temb, adaln_indices, rotary_emb, layers=n)
+            ref, floor = run(x, n), run(nudge(x), n)
+            row[f"blocks_{n}"] = {"update_rel_l2": rel_l2(ours - x, ref - x), "noise_floor": rel_l2(floor - x, ref - x),
+                                  "out_rel_l2": rel_l2(ours, ref), "finite": bool(torch.isfinite(ours).all())}
+        self.checks.append(row)
+        print("dit check", row, flush=True)
+        torch.cuda.synchronize()
+        self.check_s += time.time() - t0
 
     def report(self):
         torch.cuda.synchronize()
         steps = [s.elapsed_time(e) for s, e in self.events]
         return {"arm": self.arm, "dit_launches": len(steps), "dit_blocks_ms": steps, "dit_build_s": self.build_s,
-                "compared": self.compared, "check_s": 0.0}
+                "check_s": self.check_s, "dit_checks": self.checks, "compared": self.compared}
