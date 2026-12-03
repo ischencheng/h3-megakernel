@@ -97,7 +97,7 @@ struct AttnGateOp : megakernel::NoOp<config> {
             float acc = 0.f;
             if (2 * block + half < tiles) { // an odd tile count leaves the last half empty
                 const float *v = g.v_pooled.raw_ptr + (size_t)head * tiles * H3_HEAD_DIM + ch;
-                #pragma unroll 8
+                #pragma unroll 32 // 32 loads in flight per thread; same summation order as unroll 1
                 for (int t = 0; t < tiles; ++t) acc = fmaf(work.probs[half][t], v[t * H3_HEAD_DIM], acc);
             }
             work.coarse[half].data[ch] = __float2bfloat16(acc); // FastVideo rounds it to bf16 too

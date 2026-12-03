@@ -21,8 +21,8 @@ from dit_block import D, H, HEADS, DitBlock, compact_rows, random_model, to_comp
 from scheduler import assign_to_sms, tensorize_instructions
 
 EPS = 1e-5
-STAGES = ["norm1", "qkv", "pool", "quant", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
-OPCODES = dict(zip(STAGES, [3, 9, 5, 6, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
+STAGES = ["norm1", "qkv", "quant", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]  # quant also pools
+OPCODES = dict(zip(STAGES, [3, 9, 6, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
 
 
 class FastVideoOps:
@@ -125,12 +125,11 @@ def check(stage, g, fv, x_mid, fvc, row_map):
     if stage == "qkv":  # compact rows scattered into tile order, pad rows zero
         refs = [scatter(t[0].reshape(fvc.rows, HEADS * D)) for t in fvc.qkv(g.packed, g.scales)]
         return {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), refs)}
-    if stage == "pool":
-        return {n: near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}
-    if stage == "quant":
+    if stage == "quant":  # the fp4 q / k / v and the tile means
         refs = fv.quant(g.q, g.k, g.v)
-        return {f"{n}_{part}": same(getattr(g, f"{n}_{part}"), t, 1.0)
-                for n, ref in zip("qkv", refs) for part, t in zip(("fp4", "sf"), ref)}
+        return {**{f"{n}_{part}": same(getattr(g, f"{n}_{part}"), t, 1.0)
+                   for n, ref in zip("qkv", refs) for part, t in zip(("fp4", "sf"), ref)},
+                **{f"{n}_pooled": near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}}
     if stage == "select":
         scores, (idx, num, _, quad) = fv.select(g.q_pooled[None], g.k_pooled[None])
         rows = (g.q2k_num == num[0]) & (g.q2k_idx == idx[0]).all(-1) & (g.q2k_quad == quad[0]).all(-1)

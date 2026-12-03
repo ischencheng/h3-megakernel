@@ -13,14 +13,14 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from instructions import (
-    GEMM_BN, AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaPool,
+    GEMM_BN, VSA_POOL, AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant,
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import DAG_Node, ScheduleBuilder
 
 H, HEADS, D, FFN = 5376, 56, 128, 14336  # must match h3.cuh
 TILE = 128
-HEAD_GROUP = 8  # heads per VsaPool / AttnQuant instruction
+HEAD_GROUP = 8  # heads per AttnQuant instruction
 SELECT_BLOCKS = 8  # query blocks per VsaSelect instruction
 QKV = VSA_Q | VSA_K | VSA_V
 
@@ -228,7 +228,6 @@ class DitBlock(ScheduleBuilder):
         start = [0]
         for n in globs.tile_sizes[:tiles].tolist():
             start.append(start[-1] + n)
-        first_ctile = lambda lo: lo // TILE
         block_ctiles = lambda r: sorted({start[2 * r] // TILE, (start[min(2 * r + 2, tiles)] - 1) // TILE})
         # QKV of compact tile c signals ("qkv", c) and ("qkv", c - 1), so slot ("qkv", c) covers compact tiles c and c + 1
         qkv_signal = lambda c: [("qkv", c), ("qkv", c - 1)] if c else ("qkv", c)
@@ -239,10 +238,10 @@ class DitBlock(ScheduleBuilder):
             ("norm1", [(NormModQuant(c, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", c)) for c in ctiles]),
             ("qkv", [(GemmQkv(c, n, f32_bits(p.alpha_qkv[n * GEMM_BN // (HEADS * D)]), 1), ("norm1", c), qkv_signal(c))
                      for c in ctiles for n in range(4 * HEADS * D // GEMM_BN)]),
-            ("pool", [(VsaPool(t, h, HEAD_GROUP, QKV), ("qkv", first_ctile(start[t])), ("pool", h // HEAD_GROUP))
-                      for t in range(tiles) for h in groups]),
+            # quant also writes the tile means (VsaPool's work) from the same chunks, so q / k / v are read once
             # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
-            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV), ("qkv", block_ctiles(r)[0]), ("ready", h // HEAD_GROUP))
+            ("quant", [(AttnQuant(r, h, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0]),
+                        [("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP)])
                        for r in blocks for h in groups]),
             ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
                          ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))

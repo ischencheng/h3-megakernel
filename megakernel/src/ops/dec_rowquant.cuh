@@ -15,15 +15,13 @@ struct DecRowquantOp : megakernel::NoOp<config> {
         x0 = y0; x1 = y1; x2 = y2; x3 = y3;
     }
 
-    // the same transform across the 4 lanes that differ in bits shift and shift + 1
+    // the same transform across the 4 lanes that differ in bits shift and shift + 1, with 3 shuffles: lane a gets
+    // (v[a] + v[a ^ 1]) + (v[a ^ 2] + v[a ^ 3]), which is (v0 + v1) + (v2 + v3) up to commuting each add, so it is
+    // bit-exact with summing in lane order, and the far value v[3 - a] = v[a ^ 3]
     __device__ static inline float h4_lanes(float x, int lane, int shift) {
-        int a = (lane >> shift) & 3, base = lane & ~(3 << shift);
-        float v0 = __shfl_sync(0xffffffffu, x, base);
-        float v1 = __shfl_sync(0xffffffffu, x, base | (1 << shift));
-        float v2 = __shfl_sync(0xffffffffu, x, base | (2 << shift));
-        float v3 = __shfl_sync(0xffffffffu, x, base | (3 << shift));
-        float s = (v0 + v1) + (v2 + v3);
-        float far = a == 0 ? v3 : a == 1 ? v2 : a == 2 ? v1 : v0;
+        const float pair = x + __shfl_xor_sync(0xffffffffu, x, 1 << shift);
+        const float s = pair + __shfl_xor_sync(0xffffffffu, pair, 2 << shift);
+        const float far = __shfl_xor_sync(0xffffffffu, x, 3 << shift);
         return s - 2.f * far;
     }
 

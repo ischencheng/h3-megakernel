@@ -375,6 +375,7 @@ class GemmFc2(GemmOut):
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh
 VSA_Q, VSA_K, VSA_V = 1, 2, 4  # tensor bits of VsaPool
+VSA_POOL = 8  # AttnQuant: also write the tile means VsaPool writes
 
 
 # VsaPoolOp in ops/vsa_pool.cuh: mean of one 64-token tile of q, k or v for a range of heads

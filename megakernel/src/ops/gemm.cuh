@@ -272,7 +272,8 @@ struct GemmT : megakernel::NoOp<config> {
                     for (int n = 0; n < 16; n++) y[n] = round_bf16(make_float2(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]));
                     store_row(g, s, y, row, col_tile);
                 }
-            __threadfence(); // plain global stores of every thread, ordered before thread 0's release
+            // the consumers' bar.sync orders every thread's plain global stores before thread 0's red.release.gpu
+            // (cumulative release, as cutlass's Barrier::arrive_inc), so no per-thread fence
             consumers_signal_done(g, s);
         }
 
@@ -313,12 +314,14 @@ struct GemmT : megakernel::NoOp<config> {
                     }
                 }
             } else if constexpr (OPCODE == OPCODE_GEMM_FC1) { // [64 value | 64 gate] -> NVFP4 chunk col0 / 128 of ffn
-                // SwiGLU as minimax_h3_swiglu (FastVideo minimax_h3_fusions/swiglu.py): fp32 from the bf16 fc_in output, bf16 once
+                // SwiGLU as minimax_h3_swiglu (FastVideo minimax_h3_fusions/swiglu.py): value * (gate * sigmoid(gate)) in fp32
+                // from the bf16 fc_in output, bf16 once; sigmoid with an approximate reciprocal, as Triton divides
                 float2 act[8];
                 #pragma unroll
                 for (int n = 0; n < 8; n++) {
                     const float2 v = y[n], gt = y[n + 8];
-                    act[n] = round_bf16(make_float2(v.x * (gt.x / (1.f + __expf(-gt.x))), v.y * (gt.y / (1.f + __expf(-gt.y)))));
+                    const float sx = __fdividef(1.f, 1.f + __expf(-gt.x)), sy = __fdividef(1.f, 1.f + __expf(-gt.y));
+                    act[n] = round_bf16(make_float2(v.x * (gt.x * sx), v.y * (gt.y * sy)));
                 }
                 // NVFP4 as NormModQuantOp (FlashInfer cvt_warp_fp16_to_fp4): e4m3 scale = gsf * amax16 / 6, block j = n 2j, 2j+1
                 const float gsf = __int_as_float(s.instruction()[4]);
