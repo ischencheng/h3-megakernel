@@ -35,6 +35,13 @@ image = (
     .run_commands("uv pip uninstall pynvml || true", "uv pip install --reinstall nvidia-ml-py")
     .apt_install("cuda-nsight-systems-13-0", "cuda-nsight-compute-13-0")
     .run_commands("uv pip install ninja")  # flashinfer's jit builds the one-launch mlp (stages/dit/fi_mlp.py)
+    # nvbit and nvbit_cta/cta_time.so (--nvbit): the SM and start / end of every CTA in the profiled range
+    .run_commands("uv pip install 'cmake>=3.29'",
+                  "curl -sSL https://github.com/NVlabs/NVBit/releases/download/v1.8.2/nvbit-Linux-x86_64-1.8.2.tar.bz2"
+                  " | tar xj -C /opt")
+    .add_local_dir(HERE / "nvbit_cta", "/opt/nvbit_release_x86_64/tools/cta_time", copy=True, ignore=["*.py"])
+    .run_commands("cd /opt/nvbit_release_x86_64/tools/cta_time && cmake -S . -B build -DNVBIT_TOOL_CUDA_ARCHITECTURES=120"
+                  " && cmake --build build && find build -name 'cta_time*.so'")
     # H3MK_EXT_DIR keeps the decoder kernels' build (stages/video_decoder) across runs
     .env({"HF_HOME": "/cache/hf", "HF_XET_HIGH_PERFORMANCE": "1", "H3MK_DATA": "/tmp/h3mk-data",
           "H3MK_EXT_DIR": "/cache/h3mk-ext"})
@@ -63,7 +70,7 @@ def download():
 
 @app.function(image=image, gpu="RTX-PRO-6000", cpu=(8, 32), memory=(131072, 393216),
               volumes={"/cache": volume}, timeout=7200, retries=0)
-def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str = ""):
+def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str = "", nvbit: bool = False):
     out = Path("/cache/runs") / run_id
     out.mkdir(parents=True, exist_ok=False)
     stop = threading.Event()
@@ -75,7 +82,10 @@ def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str 
     threading.Thread(target=sync, daemon=True).start()
     env = {**os.environ, "OUT_DIR": str(out), "PYTHONUNBUFFERED": "1", "PYTHONPATH": "/root/baseline:/root/h3mk"}
     cmd = [sys.executable, f"/root/baseline/{script}", *argv]
-    # both record only what runs between cudaProfilerStart and Stop (--profile-rep)
+    # all three record only what runs between cudaProfilerStart and Stop (--profile-rep)
+    if nvbit:  # every process, so fastvideo's gpu worker too; the run ends once the block is profiled
+        env.update(LD_PRELOAD=glob.glob("/opt/nvbit_release_x86_64/tools/cta_time/build/**/cta_time.so", recursive=True)[0],
+                   CTA_TIME_DIR=str(out))
     if nsys:
         # gvisor has no perf_event_open, so no cpu sampling; node trace opens the vae's cuda graphs
         cmd = [_tool("nsys"), "profile", "--trace=cuda,nvtx", "--sample=none", "--cpuctxsw=none",
@@ -86,11 +96,15 @@ def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str 
         cmd = [_tool("ncu"), "--clock-control", "none", "--profile-from-start", "off",
                "--export", str(out / "kernels"), *shlex.split(ncu), *cmd]
     with open(out / "driver.log", "w") as log:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
+                                start_new_session=True)
         for line in proc.stdout:
             log.write(line)
             log.flush()
             print(line, end="", flush=True)
+            if nvbit and line.startswith("profiled block 0"):  # dit_swap.py --profile-block: the rest is not needed
+                os.killpg(proc.pid, 9)
+                break
         proc.wait()
     if nsys and (out / "request.nsys-rep").exists():
         subprocess.run([_tool("nsys"), "stats", "--report", "nvtx_gpu_proj_sum,cuda_gpu_kern_sum,cuda_gpu_trace", "--format", "csv",
@@ -106,5 +120,6 @@ def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str 
 
 
 @app.local_entrypoint()
-def go(run_id: str, script: str = "fastvideo_capacity.py", args: str = "", nsys: bool = False, ncu: str = ""):
-    print("returncode", run.remote(run_id, script, shlex.split(args), nsys, ncu))
+def go(run_id: str, script: str = "fastvideo_capacity.py", args: str = "", nsys: bool = False, ncu: str = "",
+       nvbit: bool = False):
+    print("returncode", run.remote(run_id, script, shlex.split(args), nsys, ncu, nvbit))
