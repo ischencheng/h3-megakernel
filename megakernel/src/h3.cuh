@@ -24,6 +24,9 @@ using config = megakernel::default_config;
 #define OPCODE_GEMM_FC1 11 // GEMM + SwiGLU + NVFP4 quantize epilogue
 #define OPCODE_GEMM_FC2 12 // GEMM + gated residual epilogue, as GEMM_OUT
 #define OPCODE_ATTN_GATE 13 // attn_out + gate * coarse branch, NVFP4 quantized for GEMM_OUT
+#define OPCODE_DEC_ROWQUANT 14 // video decoder: RMSNorm, Hadamard rotation and INT8 quantize of rows
+#define OPCODE_DEC_GEMM 15 // video decoder: INT8 GEMM with its epilogues
+#define OPCODE_DEC_ATTN 16 // video decoder: attention of one tile
 
 // constants for h3 architecture
 
@@ -52,6 +55,15 @@ using config = megakernel::default_config;
 #define H3_VIDEO_TOKENS 37296
 #define H3_AUDIO_TOKENS 414
 #define H3_NUM_TILES 668
+
+// constants for the h3 video decoder: 26 vit blocks of 32 heads of 64
+#define DEC_BLOCKS 26
+#define DEC_HIDDEN 2048
+#define DEC_FFN 8192
+#define DEC_HEADS 32
+#define DEC_HEAD_DIM 64
+#define DEC_ROTARY 48 // rope channels of each head
+#define DEC_W_ROWS (4 * DEC_HIDDEN + 2 * DEC_FFN) // qkv, out and w1 rows of one block
 
 
 struct globals_t {
@@ -87,6 +99,17 @@ struct globals_t {
     using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>>; // [H, 128, L/2] fp4 V transposed
     using attn_valid_t = kittens::gl<int, 1, 1, 1, -1>; // [2 * L/128] valid keys per 64-key half
     using attn_out_t = kittens::gl<kittens::bf16, 1, -1, -1, H3_HEAD_DIM, kittens::st_bf<64, H3_HEAD_DIM>>; // [H, L, 128]
+
+    using dec_rows_t = kittens::gl<float, 1, 1, -1, DEC_HIDDEN>; // [rows, 2048] fp32 residual stream
+    using dec_table_t = kittens::gl<float, 1, 1, -1, -1>; // [entries, columns]
+    using dec_vec_t = kittens::gl<float, 1, 1, 1, -1>; // per row or per channel
+    using dec_heads_t = kittens::gl<kittens::half, -1, -1, DEC_HEADS, DEC_HEAD_DIM,
+                                    kittens::tma::descriptor<kittens::st_hf<128, DEC_HEAD_DIM>, 1>,
+                                    kittens::tma::descriptor<kittens::st_hf<64, DEC_HEAD_DIM>, 1>,
+                                    kittens::tma::descriptor<kittens::st_hf<16, DEC_HEAD_DIM>, 1>>; // [tiles, tokens, 32, 64], tokens are tma rows
+    using dec_half_t = kittens::gl<kittens::half, 1, 1, -1, DEC_FFN>; // [rows, 8192]
+    using dec_i8_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_HIDDEN, kittens::st_fp8e4m3<128, 64>>; // int8 rows, fp8 = byte carrier
+    using dec_i8_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_FFN, kittens::st_fp8e4m3<128, 64>>;
 
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
@@ -139,6 +162,21 @@ struct globals_t {
     attn_valid_t kv_valid;
     attn_out_t attn_out; // bf16 attention output
 
+    dec_rows_t dec_x; // decoder residual stream, updated in place
+    dec_table_t dec_norm; // [2 x blocks, 2048] norm1 and norm2 weights
+    dec_heads_t dec_o; // attention output
+    dec_half_t dec_h; // swiglu output
+    dec_i8_t dec_a; // int8 rows for the 2048-deep linears
+    dec_vec_t dec_s; // their scales
+    dec_i8_ffn_t dec_a_ffn; // int8 rows for w2
+    dec_vec_t dec_s_ffn;
+    dec_heads_t dec_q, dec_k, dec_v; // [2 x tiles, tokens, 32, 64]: two buffers, so a block's qkv never overwrites keys the last block's attention reads
+    dec_i8_t dec_w; // [blocks x 24576, 2048] int8 qkv, out and w1 of each block
+    dec_i8_ffn_t dec_w_ffn; // [blocks x 2048, 8192] int8 w2
+    dec_vec_t dec_wscale, dec_wbias; // per output channel, w2's after every block's w rows
+    dec_table_t dec_gate; // [2 x blocks, 2048] scale1 and scale2
+    dec_table_t dec_cos, dec_sin; // [rows, 48]
+
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x
     dim3 grid() { return dim3(instructions.depth()); }
@@ -156,6 +194,7 @@ __device__ inline void fence_reads_before_tma() {
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words
 
+#define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
 #define LAYER_WORD 28 // which DiT block's weights and AdaLN table to use
 #define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
 #define WAIT_SLOT_WORD 30
@@ -178,14 +217,33 @@ __device__ inline void wait_for_producers(const globals &g, megakernel::state<co
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
 }
 
-// call in storer with one thread, increment the count of this instruction's slot
+// for ops whose consumers read global memory themselves: each consumer warp calls it before its first read
+template <typename globals>
+__device__ inline void consumers_wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int count = s.instruction()[WAIT_COUNT_WORD];
+    if (count == 0) return;
+    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
+    int done;
+    if (kittens::laneid() == 0) {
+        while (true) {
+            asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
+            if (done >= count) break;
+            __nanosleep(64);
+        }
+        asm volatile("fence.proxy.async.global;\n" ::: "memory");
+    }
+    __syncwarp();
+    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory"); // every lane acquires
+}
+
+// call in storer with one thread, increment the count of this instruction's slots
 template <typename globals>
 __device__ inline void signal_done(const globals &g, megakernel::state<config> &s) {
-    const int slot = s.instruction()[SIGNAL_SLOT_WORD];
+    const int slot = s.instruction()[SIGNAL_SLOT_WORD], slot2 = s.instruction()[SIGNAL_SLOT2_WORD];
     if (slot == 0) return;
-    int *bar = g.barriers.raw_ptr + slot;
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // our TMA stores ordered before the release
-    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(bar) : "memory");
+    asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(g.barriers.raw_ptr + slot) : "memory");
+    if (slot2) asm volatile("red.release.gpu.global.add.s32 [%0], 1;\n" :: "l"(g.barriers.raw_ptr + slot2) : "memory");
 }
 
 // for ops whose consumers write global memory themselves: every consumer warp calls it after its last write

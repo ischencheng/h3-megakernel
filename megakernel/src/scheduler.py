@@ -15,7 +15,8 @@ from instructions import (
     NoOp,
 )
 
-LAYER_WORD = 28  # set by dit_block.build_layers
+SIGNAL_SLOT2_WORD = 27  # a second signal slot, 0 for none; must match h3.cuh
+LAYER_WORD = 28  # 0 here, set by dit_block.build_layers
 SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
 TIMING_SLOTS = 128 # timing output for measuring performance
@@ -285,20 +286,30 @@ def assign_slots(instructions: list[Instruction]):
     """Barrier slot id and number of signaling instructions per slot name; id 0 means no slot"""
     slots, counts = {}, {}
     for ins in instructions:
-        if ins.signal is not None:
-            slots.setdefault(ins.signal, len(slots) + 1)
-            counts[ins.signal] = counts.get(ins.signal, 0) + 1
+        for name in signal_names(ins):
+            slots.setdefault(name, len(slots) + 1)
+            counts[name] = counts.get(name, 0) + 1
     for ins in instructions:
         assert ins.wait is None or ins.wait in slots, f"{ins} waits on {ins.wait}, which nothing signals"
     return slots, counts
 
 
+def signal_names(ins: Instruction) -> list:
+    """The slot names an instruction signals: ins.signal is one name, or a list of up to two"""
+    if ins.signal is None:
+        return []
+    names = ins.signal if isinstance(ins.signal, list) else [ins.signal]
+    assert len(names) <= 2, f"{ins} signals {len(names)} slots, words 29 and 27 hold two"
+    return names
+
+
 def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
-    num_padding = SIGNAL_SLOT_WORD - len(serialized)
-    assert num_padding >= 1  # word 28 is the layer
-    barrier_words = [slots.get(instruction.signal, 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
-    return serialized + [0] * num_padding + barrier_words
+    num_padding = SIGNAL_SLOT2_WORD - len(serialized)
+    assert num_padding >= 0
+    names = signal_names(instruction) + [None, None]
+    barrier_words = [slots.get(names[0], 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
+    return serialized + [0] * num_padding + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
 
 
 def tensorize_instructions(

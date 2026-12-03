@@ -10,6 +10,9 @@
 #include "ops/vsa_select.cuh"
 #include "ops/attn_sparse.cuh"
 #include "ops/attn_gate.cuh"
+#include "ops/dec_rowquant.cuh"
+#include "ops/dec_gemm.cuh"
+#include "ops/dec_attn.cuh"
 #include "pyutils/pyutils.cuh"
 #include <cute/arch/mma_sm120.hpp> // CUTLASS's NVFP4 mma
 
@@ -25,7 +28,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // name: python func name
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
-                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp>>(
+                                      AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp,
+                                      DecRowquantOp, DecGemmOp, DecAttnOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -80,5 +84,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::attn_vt,
         &globals_t::attn_vt_scales,
         &globals_t::kv_valid,
-        &globals_t::attn_out);
+        &globals_t::attn_out,
+        &globals_t::dec_x,
+        &globals_t::dec_norm,
+        &globals_t::dec_o,
+        &globals_t::dec_h,
+        &globals_t::dec_a,
+        &globals_t::dec_s,
+        &globals_t::dec_a_ffn,
+        &globals_t::dec_s_ffn,
+        &globals_t::dec_q,
+        &globals_t::dec_k,
+        &globals_t::dec_v,
+        &globals_t::dec_w,
+        &globals_t::dec_w_ffn,
+        &globals_t::dec_wscale,
+        &globals_t::dec_wbias,
+        &globals_t::dec_gate,
+        &globals_t::dec_cos,
+        &globals_t::dec_sin);
 }

@@ -85,6 +85,24 @@ DUMMIES = {
     "attn_vt_scales": ((2, 512), torch.uint8),
     "kv_valid": ((2,), torch.int32),
     "attn_out": ((1, 128, 128), torch.bfloat16),
+    "dec_x": ((128, 2048), torch.float32),
+    "dec_norm": ((2, 2048), torch.float32),
+    "dec_o": ((1, 128, 32, 64), torch.float16),
+    "dec_h": ((128, 8192), torch.float16),
+    "dec_a": ((128, 2048), torch.uint8),
+    "dec_s": ((128,), torch.float32),
+    "dec_a_ffn": ((128, 8192), torch.uint8),
+    "dec_s_ffn": ((128,), torch.float32),
+    "dec_q": ((2, 128, 32, 64), torch.float16),
+    "dec_k": ((2, 128, 32, 64), torch.float16),
+    "dec_v": ((2, 128, 32, 64), torch.float16),
+    "dec_w": ((128, 2048), torch.uint8),
+    "dec_w_ffn": ((128, 8192), torch.uint8),
+    "dec_wscale": ((1,), torch.float32),
+    "dec_wbias": ((1,), torch.float32),
+    "dec_gate": ((2, 2048), torch.float32),
+    "dec_cos": ((128, 48), torch.float32),
+    "dec_sin": ((128, 48), torch.float32),
 }
 
 
@@ -142,6 +160,24 @@ class H3Globals(BaseGlobals):
     attn_vt_scales: Tensor | None = None
     kv_valid: Tensor | None = None
     attn_out: Tensor | None = None
+    dec_x: Tensor | None = None
+    dec_norm: Tensor | None = None
+    dec_o: Tensor | None = None
+    dec_h: Tensor | None = None
+    dec_a: Tensor | None = None
+    dec_s: Tensor | None = None
+    dec_a_ffn: Tensor | None = None
+    dec_s_ffn: Tensor | None = None
+    dec_q: Tensor | None = None
+    dec_k: Tensor | None = None
+    dec_v: Tensor | None = None
+    dec_w: Tensor | None = None
+    dec_w_ffn: Tensor | None = None
+    dec_wscale: Tensor | None = None
+    dec_wbias: Tensor | None = None
+    dec_gate: Tensor | None = None
+    dec_cos: Tensor | None = None
+    dec_sin: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -160,8 +196,8 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
-    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 29-31
-    signal = None  # slot this instruction increments when it is done
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
+    signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
 
     @classmethod
@@ -460,3 +496,78 @@ class AttnGate(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 1.0
+
+
+OPCODE_DEC_ROWQUANT = 14  # must match megakernel/src/h3.cuh
+DEC_X_NORM1, DEC_O, DEC_X_NORM2, DEC_H = range(4)  # rowquant sources
+
+
+# DecRowquantOp in ops/dec_rowquant.cuh: norm, rotation and int8 quantize of 128 decoder rows
+@dataclass
+class DecRowquant(Instruction):
+    row0: int    # s.instruction()[1]
+    rows: int    # s.instruction()[2]
+    source: int  # s.instruction()[3]: DEC_X_NORM1, DEC_O, DEC_X_NORM2 or DEC_H
+    block: int   # s.instruction()[4]: picks the norm weights
+    eps: int     # s.instruction()[5]: norm eps as float32 bits
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_ROWQUANT
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "memory"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return self.rows * (4 if self.source == DEC_H else 1)
+
+
+OPCODE_DEC_GEMM = 15  # must match megakernel/src/h3.cuh
+DEC_QKV, DEC_OUT, DEC_W1, DEC_W2 = range(4)  # decoder linears
+DEC_BLOCKS, DEC_W_ROWS = 26, 4 * 2048 + 2 * 8192
+
+
+# DecGemmOp in ops/dec_gemm.cuh: one 128x128 int8 tile of a decoder linear and its epilogue
+@dataclass
+class DecGemm(Instruction):
+    linear: int  # s.instruction()[1]: DEC_QKV, DEC_OUT, DEC_W1 or DEC_W2
+    m: int       # s.instruction()[2]: row tile
+    n: int       # s.instruction()[3]: column tile
+    block: int   # s.instruction()[4]
+    eps: int     # s.instruction()[5]: qk norm eps as float32 bits
+    buffer: int  # s.instruction()[6]: which of the two q, k, v buffers
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_GEMM
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 4 if self.linear == DEC_W2 else 1
+
+
+OPCODE_DEC_ATTN = 16  # must match megakernel/src/h3.cuh
+
+
+# DecAttnOp in ops/dec_attn.cuh: 128 query rows of one head of a tile against all of the tile's keys
+@dataclass
+class DecAttn(Instruction):
+    tile: int    # s.instruction()[1]
+    head: int    # s.instruction()[2]
+    qblock: int  # s.instruction()[3]: query rows 128 qblock .. +127
+    buffer: int  # s.instruction()[4]: which of the two q, k, v buffers
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_ATTN
+
+    @classmethod
+    def tags(cls) -> dict[str, Any]:
+        return {"pool": "compute"}
+
+    def cost(self, globs: BaseGlobals) -> float:
+        return 2
