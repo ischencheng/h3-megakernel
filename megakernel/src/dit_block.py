@@ -258,8 +258,8 @@ def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
     schedule = DitBlock.build(models[0])
     g = schedule.globs
     params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
-    for name in weights[0]:
-        setattr(g, name, torch.stack([w[name] for w in weights]))
+    for name in list(weights[0]):
+        setattr(g, name, torch.stack([w.pop(name) for w in weights]))  # pop: 50 layers are 12 GB, so free each copy here
     g.norm_weight_vec = g.norm_weight_vec.flatten(0, 1)  # [2 * layers, 5376]
 
     tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
