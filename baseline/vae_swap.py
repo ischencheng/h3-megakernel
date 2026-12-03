@@ -51,6 +51,16 @@ def decoder_forward(dec, packed, hidden_states, checker=None, mk=None):
                                  width * patch_size)
 
 
+# fastvideo's eager block a few tiles at a time: attention stays within a tile, and the whole batch in fp32
+# does not fit next to the DiT megakernel's buffers
+def _by_tiles(block, x, rotary_emb, tiles=4):
+    def rows(t, i):
+        return t[i:i + tiles] if torch.is_tensor(t) and t.shape[0] == x.shape[0] else t
+    torch.cuda.empty_cache()
+    return torch.cat([block(x[i:i + tiles], tuple(rows(t, i) for t in rotary_emb)).float()
+                      for i in range(0, x.shape[0], tiles)])
+
+
 class VaeSwap:
 
     def __init__(self, check_blocks=(0, 1, 13, 25)):
@@ -106,7 +116,7 @@ class VaeSwap:
     def check(self, index, block, block_in, rotary_emb, ours):
         torch.cuda.synchronize()
         t0 = time.time()
-        fastvideo = block(block_in, rotary_emb).float()
+        fastvideo = _by_tiles(block, block_in, rotary_emb)
         ref = fused_block.reference_fp32(block, block_in, rotary_emb)
         x = block_in.float()
         row = {"block": index, "rows": x.shape[0] * x.shape[1], "input_dtype": str(block_in.dtype),
@@ -130,7 +140,7 @@ class VaeSwap:
         fused, fastvideo = blocks_in.clone(), blocks_in.clone()
         for index, block in enumerate(dec.transformer_blocks):
             fused = fused_block.forward(block, packed[index], fused, rotary_emb, inplace=True)
-            fastvideo = block(fastvideo, rotary_emb).float()
+            fastvideo = _by_tiles(block, fastvideo, rotary_emb)
         x = blocks_in.float()
         row = {"blocks": len(dec.transformer_blocks), "rows": x.shape[0] * x.shape[1],
                "megakernel_vs_fastvideo": check.error_stats(ours.float() - x, fastvideo - x),

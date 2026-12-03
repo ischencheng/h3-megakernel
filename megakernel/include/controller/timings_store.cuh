@@ -26,7 +26,7 @@ template <typename config, typename globals>
 __device__ void inline store_timings_and_reset(int *timings,
                                                int instruction_index,
                                                const globals &g) {
-    if (kittens::laneid() == 0) {
+    if (kittens::laneid() == 0 && instruction_index < g.timings.rows()) { // a short timings tensor records the first instructions only
         store_timings<config, globals>(timings, instruction_index, g);
         kittens::tma::store_async_read_wait();
 #ifdef KITTENS_BLACKWELL

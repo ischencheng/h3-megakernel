@@ -26,7 +26,8 @@ image = (
                    ignore=[".git/**", "docs-site/**", "assets/**", "comfyui/**", "apps/**", "**/__pycache__/**"])
     .run_commands(
         "cd /FastVideo && uv pip install -e .",
-        "cd /FastVideo/fastvideo-kernel && CC=gcc CXX=g++ TORCH_CUDA_ARCH_LIST=12.0a CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS= "
+        # a checkout from windows loses the exec bit and has crlf line ends
+        "cd /FastVideo/fastvideo-kernel && find . -name '*.sh' -exec sed -i 's/\\r$//' {} + -exec chmod +x {} + && CC=gcc CXX=g++ TORCH_CUDA_ARCH_LIST=12.0a CMAKE_BUILD_PARALLEL_LEVEL=4 CMAKE_ARGS= "
         "./build.sh --wheel-dir /opt/fastvideo-kernel-wheel",
         "ls -la /opt/fastvideo-kernel-wheel",  # fastvideo can only be imported on a gpu
     )
@@ -40,7 +41,7 @@ image = (
     .add_local_dir(HERE, "/root/baseline", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "harness", "/root/h3mk/harness", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "stages", "/root/h3mk/stages", ignore=["**/__pycache__/**"])
-    # the h3 megakernel, for the video decoder in one launch (stages/video_decoder/megakernel.py)
+    # the h3 megakernel, for the DiT (dit_swap.py) and the video decoder (stages/video_decoder/megakernel.py)
     .add_local_dir(HERE.parent / "megakernel", "/root/h3mk/megakernel", ignore=["**/__pycache__/**", "results/**"])
     .add_local_dir(HERE.parent / "ThunderKittens" / "include", "/root/h3mk/ThunderKittens/include")
 )

@@ -77,6 +77,7 @@ DUMMIES = {
     "q2k_num": ((56, 1), torch.int32),
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
+    "vsa_coarse": ((56, 1, 128), torch.float32),
     "attn_q": ((1, 128, 64), torch.uint8),
     "attn_q_scales": ((2, 512), torch.uint8),
     "attn_k": ((1, 128, 64), torch.uint8),
@@ -152,6 +153,7 @@ class H3Globals(BaseGlobals):
     q2k_num: Tensor | None = None
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
+    vsa_coarse: Tensor | None = None
     attn_q: Tensor | None = None
     attn_q_scales: Tensor | None = None
     attn_k: Tensor | None = None
@@ -319,6 +321,9 @@ OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
 @dataclass
 class GemmQkv(Gemm):
     """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
+
+    fused: int = 0  # s.instruction()[4]: bit 0 pools and quantizes q, k, v in the epilogue, bit 1 skips their bf16 store
+    FUSE_POOL_QUANT, SKIP_QKV_STORE = 1, 2
 
     @classmethod
     def opcode(cls) -> int:
