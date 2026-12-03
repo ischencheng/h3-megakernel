@@ -61,8 +61,8 @@ def stage_cycles(g, layers):
 
 class DitSwap:
 
-    def __init__(self):
-        self.mk = build(verbose=False)
+    def __init__(self, timings=False):  # compare needs the timings
+        self.mk, self.timings = build(verbose=False), timings
         self.blocks = self.g = self.key = None
         self.build_s = 0.0
         self.set_arm("fastvideo")
@@ -102,7 +102,7 @@ class DitSwap:
                           adaln_table=inputs["adaln_table"][i], tile_sizes=meta.variable_block_sizes,
                           prefix=meta.num_prefix_tiles, video_spans=meta.video_tile_spans,
                           sparsity=float(meta.VSA_sparsity), **shared)
-            for i, b in enumerate(self.blocks)])
+            for i, b in enumerate(self.blocks)], self.timings)
 
     @torch.no_grad()
     def block(self, module, x, temb, adaln_indices, rotary_emb, seq_len):

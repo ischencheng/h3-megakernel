@@ -11,7 +11,8 @@ OUT = Path(os.environ.get("OUT_DIR", "out"))
 MODEL = "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer"
 REVISION = "9d0d0d3ae69365aded83fab5562f00f9f06c12aa"
 
-PROMPT = "A red fox runs through fresh snow at dawn, with pawsteps, winter wind and distant birds."
+PROMPT = ("A night train sliding past on an elevated track, sparks from the rails, neon city behind, static shot. "
+          "The subject moves; the camera does not.")
 
 
 class PeakMemory(threading.Thread):
@@ -45,6 +46,19 @@ ENV = {
 }
 
 
+# --swap both: the DiT's and the video decoder's swaps on the same arm
+class BothSwaps:
+    def __init__(self, *swaps):
+        self.swaps = swaps
+
+    def set_arm(self, arm):
+        for s in self.swaps:
+            s.set_arm(arm)
+
+    def report(self):
+        return {k: v for s in self.swaps for k, v in s.report().items()}
+
+
 def psnr(a, b):
     err = subprocess.run(["ffmpeg", "-i", a, "-i", b, "-lavfi", "psnr", "-f", "null", "-"],
                          capture_output=True, text=True).stderr
@@ -75,9 +89,9 @@ def main():
                         help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
                              "mlp_one_launch (mlp_swap.py), fastvideo, fused, megakernel (vae_swap.py) "
                              "or fastvideo, megakernel, compare (dit_swap.py)")
-    parser.add_argument("--swap", choices=("mlp", "vae", "dit"), default="mlp",
+    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "both"), default="mlp",
                         help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py), "
-                             "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py)")
+                             "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py), both: dit and vae")
     parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
     parser.add_argument("--empty-cache", action="store_true",
                         help="release PyTorch's cached memory before each request, so each peak is that request's own")
@@ -130,10 +144,15 @@ def main():
         import vae_swap
 
         swap = vae_swap.VaeSwap()
+    elif args.arms and args.swap == "both":
+        import dit_swap
+        import vae_swap
+
+        swap = BothSwaps(dit_swap.DitSwap(), vae_swap.VaeSwap())
     elif args.arms and args.swap == "dit":
         import dit_swap
 
-        swap = dit_swap.DitSwap()
+        swap = dit_swap.DitSwap(timings="compare" in args.arms)
     elif args.arms:
         import mlp_swap
 

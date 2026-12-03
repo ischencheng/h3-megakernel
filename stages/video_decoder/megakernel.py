@@ -60,6 +60,7 @@ class Decoder:
                               dec_s_ffn=torch.empty(rows, device=dev))
             schedule = decoder_schedule(globs, tiles, tokens, DEC_BLOCKS, *self.eps)
             tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule))
+            globs.timings = globs.timings[:, :1].clone()  # nothing reads them, so keep no records
             self.runs[tiles, tokens] = globs
         return self.runs[tiles, tokens]
 

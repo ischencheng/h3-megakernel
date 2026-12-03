@@ -252,9 +252,10 @@ class DitBlock(ScheduleBuilder):
         return nodes, DAG_Node(NoOp(), stage_nodes)
 
 
-def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
+def build_layers(models: list[DitBlockModel], timings: bool = True) -> DitBlockGlobals:
     """One launch that runs len(models) blocks in a row on models[0]'s inputs.
-    Builds the instructions of one block, then copies them per layer and overwrites what differs"""
+    Builds the instructions of one block, then copies them per layer and overwrites what differs.
+    timings=False keeps no timing records, 6 GB for 50 layers"""
     schedule = DitBlock.build(models[0])
     g = schedule.globs
     params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
@@ -288,6 +289,7 @@ def build_layers(models: list[DitBlockModel]) -> DitBlockGlobals:
             ins[..., word][mask] = f32_bits(value)
         layers.append(ins)
     g.instructions = torch.cat(layers, dim=1)
-    g.timings = torch.zeros(*g.instructions.shape[:2], g.timings.shape[-1], dtype=torch.int32, device=base.device)
+    sms, rows = g.instructions.shape[:2]
+    g.timings = torch.zeros(sms, rows if timings else 1, g.timings.shape[-1], dtype=torch.int32, device=base.device)
     g.barriers = torch.zeros(len(models) * slots + 1, dtype=torch.int32, device=base.device)
     return g
