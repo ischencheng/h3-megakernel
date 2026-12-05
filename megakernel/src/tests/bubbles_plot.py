@@ -1,0 +1,197 @@
+# per-SM timelines of one DiT block: FastVideo (nsys kernel times, with each SM's busy spans from NVBit's
+# baseline/nvbit_cta, else estimated from ncu's per-kernel SM activity) and the megakernel (its own per-instruction
+# clock64 timings), drawn to img/bubbles_*.png
+#   python bubbles_plot.py [results dir with bubbles-nsys-1222/, bubbles-ncu-1222/ and optionally bubbles-nvbit/]
+import csv
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from matplotlib.colors import to_rgb
+from matplotlib.patches import Patch
+
+ROOT = Path(__file__).resolve().parents[3]
+RES = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "megakernel" / "results" / "bubbles"
+SMS, US = 188, 2  # SM rows, raster step in microseconds
+MK_GHZ = 2.506  # megakernel SM clock: 135.47M cycles took 54.06 ms in dit_block_chain's timeline
+
+STAGES = ["NORM_MOD_QUANT", "GEMM_QKV", "VSA_SELECT", "ATTN_SPARSE", "ATTN_GATE", "GEMM_OUT", "GEMM_FC1", "GEMM_FC2"]  # opcode names
+COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+OTHER, IDLE, INK, MUTED = "#a3a3a0", "#ffffff", "#1f1f1e", "#6b6b68"
+PALETTE = np.array([to_rgb(c) for c in COLORS + [OTHER, IDLE]])
+OTHER_I, IDLE_I = len(COLORS), len(COLORS) + 1
+
+# FastVideo's 106 block kernels, by position, to the megakernel stage that now does their work
+# (0-2 adaLN modulation and 4-10 layout / rope glue have no stage: the megakernel's inputs are prepared once per call)
+FV_STAGE = {3: 0, 97: 0, **{i: 1 for i in [*range(11, 20), 79, 80, 81]}, **{i: 2 for i in range(20, 79)}, 82: 3,
+            **{i: 4 for i in range(83, 94)}, **{i: 5 for i in range(94, 97)}, **{i: 6 for i in range(98, 102)},
+            **{i: 7 for i in range(102, 106)}}
+MK_STAGE = {3: 0, 9: 1, 7: 2, 8: 3, 13: 4, 10: 5, 11: 6, 12: 7}  # opcode -> stage (opcode 3 is norm1 and norm2)
+
+
+def nvbit_spans():
+    """per kernel, (sm, start, end) busy spans as fractions of the kernel's span, from cta_time.so; None if not run"""
+    files = sorted((RES / "bubbles-nvbit").glob("cta_times.*.txt"))
+    kernels = []
+    for path in files:
+        for line in open(path):
+            if line[0] == "K":
+                kernels.append([int(line.split()[2]), []])
+            elif line[0] == "S":
+                sm, a, b = map(int, line.split()[1:])
+                kernels[-1][1].append((sm, a, b))
+    if not kernels:
+        return None
+    out = []
+    for ctas, spans in kernels:
+        end = max(b for _, _, b in spans)
+        out.append((ctas, [(sm, a / end, b / end) for sm, a, b in spans]))
+    return out
+
+
+def fastvideo():
+    """(start_us, dur_us, stage, [(sm, start, end) busy spans as fractions of dur]) per kernel, and the source"""
+    trace = [r for r in csv.DictReader(open(RES / "bubbles-nsys-1222" / "request_cuda_gpu_trace.csv")) if r["GrdX"]]
+    rd = csv.reader(open(RES / "bubbles-ncu-1222" / "kernels.csv", encoding="utf-8", errors="replace"))
+    hdr = next(rd)
+    next(rd)
+    ncu = [dict(zip(hdr, r)) for r in rd]
+    assert len(trace) == len(ncu) == 106
+    t0 = int(trace[0]["Start (ns)"])
+    nv = nvbit_spans()
+    if nv is not None:
+        assert len(nv) == len(trace), (len(nv), len(trace))
+        out = []
+        for i, (t, (ctas, spans)) in enumerate(zip(trace, nv)):
+            assert ctas == int(t["GrdX"]) * int(t["GrdY"]) * int(t["GrdZ"]), i  # the same launch as nsys's
+            # NVBit runs each kernel alone and slower; its per-SM spans are stretched onto the kernel's nsys time
+            out.append(((int(t["Start (ns)"]) - t0) / 1e3, int(t["Duration (ns)"]) / 1e3, FV_STAGE.get(i, OTHER_I),
+                        spans))
+        return out, "NVBit"
+    out = []
+    for i, (t, m) in enumerate(zip(trace, ncu)):
+        assert t["Name"].split("<")[0].split("::")[-1] in m["Kernel Name"], i
+        el = float(m["sm__cycles_elapsed.avg"])
+        avg, lo, hi = (float(m[f"sm__cycles_active.{s}"]) / el for s in ("avg", "min", "max"))
+        grid = int(t["GrdX"]) * int(t["GrdY"]) * int(t["GrdZ"])
+        # ncu gives min / avg / max over SMs, not each SM: SMs past the grid get nothing, the rest spread
+        # linearly between a low and the max with the measured mean
+        busy = min(grid, SMS) if lo == 0 else SMS
+        mean = min(avg * SMS / busy, 1.0)
+        low = lo if lo > 0 else max(2 * mean - hi, 0.0)
+        f = np.zeros(SMS)
+        f[:busy] = np.linspace(hi, low, busy) if busy > 1 else hi
+        f[:busy] *= mean / max(f[:busy].mean(), 1e-9)
+        out.append(((int(t["Start (ns)"]) - t0) / 1e3, int(t["Duration (ns)"]) / 1e3, FV_STAGE.get(i, OTHER_I),
+                    [(sm, 0.0, x) for sm, x in enumerate(np.clip(f, 0, 1)) if x > 0]))
+    return out, "ncu estimate"
+
+
+def megakernel():
+    """(sm, busy_start_us, end_us, stage) per instruction; busy starts once its inputs are ready"""
+    d = torch.load(RES / "bubbles-nsys-1222" / "megakernel_block0.pt", map_location="cpu")
+    op, s, e, rd = (d[k].long().numpy() for k in ("opcode", "start", "end", "ready"))
+    valid = op > 0
+    t0 = s[valid].min()
+    busy = np.where(rd > 0, np.maximum(s, rd), s)
+    us = lambda c: (c - t0) / (MK_GHZ * 1e3)
+    sm, ins = np.nonzero(valid)
+    return [(a, us(busy[a, b]), us(e[a, b]), MK_STAGE[op[a, b]]) for a, b in zip(sm, ins)], d
+
+
+def raster(span_us, paint):
+    grid = np.full((SMS, int(span_us / US) + 1), IDLE_I, np.int8)
+    paint(grid, lambda us: int(round(us / US)))
+    return grid
+
+
+def to_rgb_image(grid, width_px):
+    # average the fine raster down to the figure's pixel columns, so short kernels blend instead of vanishing
+    rgb = PALETTE[grid]
+    cols = rgb.shape[1] // width_px * width_px
+    return rgb[:, :cols].reshape(SMS, width_px, -1, 3).mean(2)
+
+
+def panel(ax, strip, grid, span_us, title, total_ms, note):
+    ax.imshow(to_rgb_image(grid, 1800), aspect="auto", interpolation="nearest", extent=(0, span_us / 1e3, SMS, 0))
+    ax.set_yticks([0, 47, 94, 141, 187])
+    ax.set_ylabel("SM", color=MUTED)
+    strip.set_title(title, loc="left", fontsize=12, color=INK, fontweight="bold", pad=4)
+    strip.set_title(note, loc="right", fontsize=9.5, color=MUTED, pad=4)
+    ax.axvline(total_ms, color=INK, lw=1)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(colors=MUTED, labelsize=9)
+
+
+def stage_strip(ax, spans, xmax):
+    # kernel boundaries over the SM raster, like a "kernel bar" per launch
+    for a, b, st in spans:
+        ax.barh(0, b - a, left=a, height=1, color=PALETTE[st], edgecolor="white", linewidth=0.6)
+    ax.set_xlim(0, xmax)
+    ax.set_ylim(-0.5, 0.5)
+    ax.axis("off")
+
+
+def main():
+    fv, source = fastvideo()
+    fv_span = max(s + d for s, d, _, _ in fv)
+    mk, d = megakernel()
+    mk_span = max(e for _, _, e, _ in mk)
+    xmax = max(fv_span, mk_span) / 1e3 * 1.01
+
+    def paint_fv(grid, b):
+        for s, dur, st, spans in fv:
+            for sm, a, e in spans:
+                if sm < SMS:
+                    grid[sm, b(s + dur * a):b(s + dur * e) + 1] = st
+
+    def paint_mk(grid, b):
+        for sm, s, e, st in mk:
+            grid[sm, b(s):b(e) + 1] = st
+
+    fv_grid, mk_grid = raster(xmax * 1e3, paint_fv), raster(xmax * 1e3, paint_mk)
+    fv_idle = (fv_grid[:, :int(fv_span / US)] == IDLE_I).mean()
+    mk_idle = (mk_grid[:, :int(mk_span / US)] == IDLE_I).mean()
+    attn = fv[82]
+    legend = [Patch(color=c, label=n) for c, n in zip(COLORS, STAGES)] + [
+        Patch(color=OTHER, label="adaLN / layout glue"), Patch(facecolor=IDLE, edgecolor=MUTED, label="idle (bubble)")]
+
+    for name, pairs in [("bubbles_fastvideo", [0]), ("bubbles_megakernel", [1]), ("bubbles", [0, 1])]:
+        rows = [0.18, 2.2, 0.45, 0.18, 2.2][:3 * len(pairs) - 1]  # strip, SMs, spacer, strip, SMs
+        fig, axes = plt.subplots(len(rows), 1, figsize=(14, 1.3 + 2.4 * len(pairs)), sharex=True,
+                                 gridspec_kw={"height_ratios": rows, "hspace": 0.08})
+        fig.patch.set_facecolor("#fcfcfb")
+        if len(pairs) == 2:
+            axes[2].axis("off")
+        for k, which in enumerate(pairs):
+            strip, ax = axes[3 * k], axes[3 * k + 1]
+            if which == 0:
+                stage_strip(strip, [(s / 1e3, (s + dur) / 1e3, st) for s, dur, st, _ in fv], xmax)
+                panel(ax, strip, fv_grid, xmax * 1e3, f"FastVideo: 106 kernels, {fv_span / 1e3:.1f} ms", fv_span / 1e3,
+                      f"per-SM spans: {source}   SM-time idle: {fv_idle:.0%}   sparse attention: 170 CTAs on {SMS} "
+                      f"SMs for {attn[1] / 1e3:.1f} ms")
+            else:
+                strip.barh(0, mk_span / 1e3, height=1, color="#d9d9d6")
+                strip.text(mk_span / 2e3, 0, "one launch", ha="center", va="center", fontsize=9, color=INK)
+                strip.set_xlim(0, xmax)
+                strip.set_ylim(-0.5, 0.5)
+                strip.axis("off")
+                panel(ax, strip, mk_grid, xmax * 1e3, f"Megakernel: {len(mk):,} instructions, {mk_span / 1e3:.1f} ms",
+                      mk_span / 1e3, f"SM-time idle (incl. waiting on inputs): {mk_idle:.0%}")
+        axes[-1].set_xlabel("ms into the block", color=MUTED)
+        axes[-1].set_xlim(0, xmax)
+        fig.legend(handles=legend, loc="lower center", ncol=5, frameon=False, fontsize=9,
+                   bbox_to_anchor=(0.5, 0.0))
+        fig.subplots_adjust(left=0.05, right=0.99, top=0.9 if len(pairs) == 1 else 0.94, bottom=0.3 if len(pairs) == 1 else 0.16)
+        fig.savefig(ROOT / "img" / f"{name}.png", dpi=150, facecolor=fig.get_facecolor())
+        plt.close(fig)
+    print(f"fastvideo {fv_span / 1e3:.2f} ms idle {fv_idle:.1%}; megakernel {mk_span / 1e3:.2f} ms idle {mk_idle:.1%}")
+
+
+if __name__ == "__main__":
+    main()

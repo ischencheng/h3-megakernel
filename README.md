@@ -3,9 +3,13 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 * Chen Cheng, Ryan Morris, Neel Shejwalkar
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
-### Demo
+### Performance Results
+![](img/cumulative_per_stage_ldmatrix.png)
+![](img/bubbles_with_nvbit.png)
+*Small variance between the two charts due to different testing runs*
 
 
+### Correctness Comparison
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
 
@@ -53,6 +57,11 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
 
 # Results
 
+### Before
 ![](img/cumulative_per_stage.png)
+
+### After
+![](img/cumulative_per_stage_ldmatrix.png)
+
 
 # Glossary

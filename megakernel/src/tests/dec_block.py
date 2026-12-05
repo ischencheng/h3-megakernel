@@ -52,23 +52,56 @@ def buffers(dev, x0, angle):
     }
 
 
-def reference(ref, w, b, x):
-    # kernels.cu for the rowquants and gemms, pytorch's attention in fp16
+STEPS = ["rowquant norm1", "gemm qkv", "attn", "rowquant o", "gemm out", "rowquant norm2", "gemm w1", "rowquant h",
+         "gemm w2"]  # the order of one block
+
+
+def reference(ref, w, b, x, mark=lambda name: None):
+    # kernels.cu for the rowquants and gemms, pytorch's attention in fp16; mark(step) after each step
     base, w2_at = b * DEC_W_ROWS, DEC_BLOCKS * DEC_W_ROWS + b * H
     lin = lambda lo, hi: (w["dec_w"][base + lo:base + hi].view(torch.int8), w["dec_wscale"][base + lo:base + hi],
                           w["dec_wbias"][base + lo:base + hi])
     xr = x["dec_x"]
     a, s = ref.rowquant(xr, w["dec_norm"][2 * b], NORM_EPS)
+    mark("rowquant norm1")
     q, k, v = ref.gemm_qkv(a, s, *lin(0, 3 * H), x["dec_cos"], x["dec_sin"], QK_EPS)
+    mark("gemm qkv")
     heads = lambda t: t.view(TILES, TOKENS, 32, 64).transpose(1, 2)
     o = F.scaled_dot_product_attention(heads(q), heads(k), heads(v)).transpose(1, 2).reshape(ROWS, H).contiguous()
+    mark("attn")
     a, s = ref.rowquant(o, None, 0.0)
+    mark("rowquant o")
     ref.gemm_residual(a, s, *lin(3 * H, 4 * H), w["dec_gate"][2 * b], xr)
+    mark("gemm out")
     a, s = ref.rowquant(xr, w["dec_norm"][2 * b + 1], NORM_EPS)
+    mark("rowquant norm2")
     hh = ref.gemm_swiglu(a, s, *lin(4 * H, 4 * H + 2 * F_))
+    mark("gemm w1")
     a, s = ref.rowquant(hh, None, 0.0)
+    mark("rowquant h")
     w2 = (w["dec_w_ffn"][b * H:(b + 1) * H].view(torch.int8), w["dec_wscale"][w2_at:w2_at + H], w["dec_wbias"][w2_at:w2_at + H])
     ref.gemm_residual(a, s, *w2, w["dec_gate"][2 * b + 1], xr)
+    mark("gemm w2")
+
+
+def per_step_ms(run, reps=5):
+    # median over reps of each step's time, summed over the blocks; run(mark) calls mark(step) after each step
+    times = {}
+    for _ in range(reps):
+        events = [(None, torch.cuda.Event(enable_timing=True))]
+        events[0][1].record()
+
+        def mark(name):
+            events.append((name, torch.cuda.Event(enable_timing=True)))
+            events[-1][1].record()
+        run(mark)
+        torch.cuda.synchronize()
+        total = {}
+        for (_, a), (name, b) in zip(events, events[1:]):
+            total[name] = total.get(name, 0.0) + a.elapsed_time(b)
+        for name, t in total.items():
+            times.setdefault(name, []).append(t)
+    return {name: sorted(t)[len(t) // 2] for name, t in times.items()}
 
 
 def main():
@@ -103,10 +136,11 @@ def main():
         tensorize_instructions(g, assign_to_sms("rr", schedule=Schedule(g, step, DAG_Node(NoOp(), []))))
         steps.append(g)
 
-    def stepped():
+    def stepped(mark=lambda name: None):
         split["dec_x"].copy_(x0)
-        for g in steps:
+        for g, name in zip(steps, STEPS * BLOCKS):
             mk.h3(*g.args())
+            mark(name)
     stepped()
     torch.cuda.synchronize()
     same = torch.equal(one["dec_x"], split["dec_x"])
@@ -114,10 +148,10 @@ def main():
     # kernels.cu and pytorch attention, block by block
     theirs = buffers(dev, x0, angle)
 
-    def reference_run():
+    def reference_run(mark=lambda name: None):
         theirs["dec_x"].copy_(x0)
         for b in range(BLOCKS):
-            reference(ref, w, b, theirs)
+            reference(ref, w, b, theirs, mark)
     reference_run()
     torch.cuda.synchronize()
     diff = one["dec_x"] - theirs["dec_x"]
@@ -134,6 +168,15 @@ def main():
     print(f"{'one launch':>26}  {gpu_ms(chained, 1, 5):.2f}")
     print(f"{'one launch per step':>26}  {gpu_ms(stepped, 1, 5):.2f}")
     print(f"{'kernels.cu + torch sdpa':>26}  {gpu_ms(reference_run, 1, 5):.2f}")
+
+    # each step alone: kernels.cu (and sdpa) against the same step as its own megakernel launch
+    assert len(steps) == len(STEPS) * BLOCKS
+    theirs_ms, ours_ms = per_step_ms(reference_run), per_step_ms(stepped)
+    print(f"\ntime per step (ms), summed over {BLOCKS} blocks, each step launched alone")
+    print(f"{'step':>16}  {'kernels.cu':>10}  {'megakernel':>10}  {'ratio':>6}")
+    for name in STEPS:
+        print(f"{name:>16}  {theirs_ms[name]:>10.3f}  {ours_ms[name]:>10.3f}  {ours_ms[name] / theirs_ms[name]:>5.2f}x")
+    print(f"{'total':>16}  {sum(theirs_ms.values()):>10.3f}  {sum(ours_ms.values()):>10.3f}")
     if not ok:
         raise SystemExit(1)
 

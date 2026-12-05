@@ -84,9 +84,14 @@ def main():
     parser.add_argument("--empty-cache", action="store_true",
                         help="release PyTorch's cached memory before each request, so each peak is that request's own")
     parser.add_argument("--no-checks", action="store_true", help="skip vae_swap.py's checks against fp32")
+    parser.add_argument("--profile-block", action="store_true",
+                        help="dit_swap.py: block 0 of the second step inside cudaProfilerStart/Stop, and the megakernel's "
+                             "per-SM timings of it")
     args = parser.parse_args()
     if args.no_checks:
         os.environ["H3MK_VAE_CHECK"] = "0"
+    if args.profile_block:
+        os.environ["H3MK_PROFILE_BLOCK"] = "1"
 
     OUT.mkdir(parents=True, exist_ok=True)
     os.environ.update(ENV)
