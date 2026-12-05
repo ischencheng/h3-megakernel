@@ -55,6 +55,38 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
     - `attn_quant`
     - 
 
+## How to Run
+
+Our project is setup to be run on modal GPUs, but other GPU providers could be used if you follow their framework.
+
+To run, in a Python virtual environment with modal installed, run
+```bash
+modal run --detach baseline/fastvideo_modal.py::go
+```
+with the following flags
+
+| Flag  | Default Value | Description |
+|:-------------|:--------------:|--------------:|
+| `--run-id`    | Required         | Assign an id for a run to indicate the directory to save results under           |
+| `--script`    | Pending        | 250           |
+| `--args`    | Complete       | 500           |
+| `--args`    | Complete       | 500           |
+| `--args`    | Complete       | 500           |
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `--shapes` | `WxH` list | `1344x768` | Size of video output (in pixels) |
+| `--frames` | int | `124` | Frames per video, 17n + 5. 124 is 5 s at 24 fps. |
+| `--reps` | int | `3` | Requests per size when `--arms` is not given. The first is a warmup. Ignored with `--arms`. |
+| `--swap` | choice | `mlp` | Which part of FastVideo `--arms` replaces: `mlp`, `vae`, `dit` or `full`. See [Swaps and arms](#swaps-and-arms). |
+| `--arms` | name list | none | One request per arm, after one warmup request that uses FastVideo. Without `--arms`, every request is plain FastVideo and `--swap` does nothing. |
+| `--profile-rep` | int | none | Records request number N (0 is the first) for a profiler. With `--arms`, any value records every request after the warmup. Also turns on FastVideo's NVTX ranges for stages, steps and blocks. |
+| `--profile-block` | flag | off | `--swap dit` only. Records block 0 of the second denoising step for a profiler, and saves the megakernel's per-SM timings of the same block to `megakernel_block0.pt`. |
+| `--empty-cache` | flag | off | Frees PyTorch's cached memory before each request, so each request's peak memory is its own. |
+| `--no-checks` | flag | off | `--swap vae` and `full`: skips the video decoder's checks against FP32. Saves memory and time. |
+| `--check-calls` | int | `3` | `--swap mlp`: MLP calls per arm checked against FP32. |
+
+
 # Results
 
 ### Before

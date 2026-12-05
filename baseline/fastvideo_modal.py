@@ -1,3 +1,5 @@
+## Wrapping script for all H3 runs, both FastVideo or FastVideo with our megakernels swapped in
+
 import glob
 import os
 import shlex
@@ -56,6 +58,7 @@ app = modal.App("h3mk-fastvideo")
 
 
 def _tool(name):
+    ''' Helper to find ncu or nsys for nsight profiling tools '''
     return shutil.which(name) or sorted(glob.glob(f"/opt/nvidia/nsight-*/*/{name}") +
                                         glob.glob(f"/opt/nvidia/nsight-*/*/bin/{name}"))[-1]
 
