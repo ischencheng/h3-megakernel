@@ -1,6 +1,8 @@
 """Instruction DAG of one H3 DiT block, on one set of H3Globals buffers.
 
-Every row is in tile order: x has 128 * blocks rows, 64 per VSA tile, pad rows included.
+Attention runs on rows in tile order (128 * blocks rows, 64 per VSA tile, pad rows included). The residual stream x and
+the linears run on compact rows: the real tokens in tile order with the pad rows left out, padded with zero rows to a
+whole 128-row tile. GEMM_QKV scatters its rows into tile order (row_map), ATTN_GATE gathers them back (tile_rows).
 """
 
 import struct
@@ -11,16 +13,20 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from instructions import (
-    AttnGate, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant, VsaSelect,
+    GEMM_BN, VSA_POOL, AttnGate, AttnQuant, AttnSparse, GemmFc1, GemmFc2, GemmOut, GemmQkv, H3Globals, NoOp, NormModQuant,
+    VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import (
-    LAYER_WORD, SIGNAL_SLOT_WORD, DAG_Node, ScheduleBuilder, assign_to_sms, tensorize_instructions,
+    LAYER_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node, ScheduleBuilder,
+    assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_queues, simulate_assign,
+    tensorize_instructions,
 )
 
 H, HEADS, D, FFN = 5376, 56, 128, 14336  # must match h3.cuh
 TILE = 128
-HEAD_GROUP = 8  # heads whose QKV tiles one select / attention slot waits on
+HEAD_GROUP = 8  # heads per AttnQuant instruction
 SELECT_BLOCKS = 8  # query blocks per VsaSelect instruction
+QKV = VSA_Q | VSA_K | VSA_V
 
 
 def f32_bits(x):
@@ -125,6 +131,25 @@ def random_model(text=214, audio=200, video=(37, 24, 42), sparsity=0.8, seed=0):
         tile_sizes=sizes, prefix=prefix, video_spans=video_spans, sparsity=sparsity)
 
 
+def compact_rows(tile_sizes: Tensor, rows: int):
+    """row_map [S] = tile-order row of each compact row, tile_rows [rows] = compact row of each tile-order row or -1"""
+    padded = F.pad(tile_sizes, (0, rows // 64 - tile_sizes.numel()))
+    row = torch.arange(rows, device=tile_sizes.device)
+    valid = row % 64 < padded[row // 64]
+    row_map = row[valid].to(torch.int32)
+    tile_rows = torch.full((rows,), -1, dtype=torch.int32, device=tile_sizes.device)
+    tile_rows[row_map.long()] = torch.arange(row_map.numel(), dtype=torch.int32, device=tile_sizes.device)
+    return row_map, tile_rows
+
+
+def to_compact(t: Tensor, row_map: Tensor, fill=0):
+    """rows of t (tile order) at row_map, then fill rows up to a whole 128-row tile"""
+    S = row_map.numel()
+    out = torch.full((-(-S // TILE) * TILE, *t.shape[1:]), fill, dtype=t.dtype, device=t.device)
+    out[:S] = t[row_map.long()]
+    return out
+
+
 def repack_fc1(fc1: Nvfp4Linear):
     """Reorder fc_in's rows so each 128-row tile is 64 value | 64 gate rows, as GemmFc1 reads them"""
     idx = torch.arange(FFN, device=fc1.packed.device).view(-1, 64)
@@ -166,15 +191,16 @@ def block_weights(model: DitBlockModel) -> dict[str, Tensor]:
 
 
 class DitBlock(ScheduleBuilder):
-    # the QKV epilogue pools and quantizes q, k, v; SKIP_QKV_STORE drops their bf16 copy, which only the test reads
-    FUSED = GemmQkv.FUSE_POOL_QUANT | GemmQkv.SKIP_QKV_STORE
-
     @classmethod
     def make_globals(cls, model: DitBlockModel) -> DitBlockGlobals:
         rows, tiles = model.x.shape[0], model.tile_sizes.numel()
         blocks = rows // TILE
+
         zeros = lambda *shape, dtype=torch.uint8: torch.zeros(shape, dtype=dtype, device=model.x.device)
         bf16, f32_t, i32 = torch.bfloat16, torch.float32, torch.int32
+        row_map, tile_rows = compact_rows(model.tile_sizes, rows)
+        crows = -(-row_map.numel() // TILE) * TILE  # compact rows, a whole number of tiles
+        pad_index = model.adaln_table.shape[0] - 1  # the all-zero table row of the pad tokens
         q_fp4, k_fp4, v_fp4 = zeros(HEADS, rows, D // 2), zeros(HEADS, rows, D // 2), zeros(HEADS, D, rows // 2)
         q_sf, k_sf, v_sf = zeros(HEADS, rows, D // 16), zeros(HEADS, rows, D // 16), zeros(HEADS, D, rows // 16)
         tile_sizes = F.pad(model.tile_sizes, (0, 2 * blocks - tiles)).to(i32)
@@ -183,11 +209,13 @@ class DitBlock(ScheduleBuilder):
             device=model.x.device, params=block_params(model),
             # weights and inputs
             **block_weights(model),
-            x=model.x.clone(),  # updated in place
-            adaln_index=model.adaln_index, rope_cos=model.rope_cos, rope_sin=model.rope_sin,
+            x=to_compact(model.x, row_map),  # compact, updated in place
+            adaln_index=to_compact(model.adaln_index, row_map, pad_index),
+            row_map=row_map, tile_rows=tile_rows,
+            rope_cos=to_compact(model.rope_cos, row_map), rope_sin=to_compact(model.rope_sin, row_map),
             tile_sizes=tile_sizes, kv_valid=tile_sizes,
             # intermediates
-            packed=zeros(rows, H // 2), scales=zeros(blocks * (H // 64), 512),
+            packed=zeros(crows, H // 2), scales=zeros(crows // TILE * (H // 64), 512),
             **{name: zeros(rows, HEADS * D, dtype=bf16) for name in ("q", "k", "v", "gate")},
             **{name: zeros(HEADS, tiles, D, dtype=f32_t) for name in ("q_pooled", "k_pooled", "v_pooled")},
             q_fp4=q_fp4, q_sf=q_sf, k_fp4=k_fp4, k_sf=k_sf, v_fp4=v_fp4, v_sf=v_sf,
@@ -197,41 +225,78 @@ class DitBlock(ScheduleBuilder):
             q2k_quad=zeros(HEADS, blocks, blocks), vsa_scores=zeros(HEADS, tiles, tiles, dtype=f32_t),
             vsa_coarse=zeros(HEADS, tiles, D, dtype=f32_t),
             attn_out=zeros(HEADS, rows, D, dtype=bf16),
-            o_packed=zeros(rows, HEADS * D // 2), o_scales=zeros(blocks * (HEADS * D // 64), 512),
-            ffn_packed=zeros(rows, FFN // 2), ffn_scales=zeros(blocks * (FFN // 64), 512))
+            o_packed=zeros(crows, HEADS * D // 2), o_scales=zeros(crows // TILE * (HEADS * D // 64), 512),
+            ffn_packed=zeros(crows, FFN // 2), ffn_scales=zeros(crows // TILE * (FFN // 64), 512))
 
     @classmethod
-    def make_dag(cls, globs: DitBlockGlobals, stop_after_op: str | None = None, layer_limit: int | None = None):
-        """Nodes in dependency order, so "rr" and "wave" queues cannot deadlock.
-        stop_after_op: name of the last stage to run, e.g. "qkv" """
+    def make_dag(cls, globs: DitBlockGlobals, stop_after_op: str | None = None, layer_limit: int | None = None,
+                 overlap: bool = True, layered: bool = False):
+        """nodes in dependency order; overlap: waits per head group and per row instead of whole stages;
+        layered: the first instructions also wait on the block before (build_layers)"""
         assert layer_limit is None, "one block only"
         p = globs.params
-        rows, tiles = globs.x.shape[0], globs.k_pooled.shape[1]
+        rows, tiles = globs.q.shape[0], globs.k_pooled.shape[1]
         assert rows % TILE == 0 and (tiles + 1) // 2 == rows // TILE, f"{rows} rows do not hold {tiles} tiles"
-        blocks = range(rows // TILE)
-        hq = lambda c: ("hq", c % HEADS // HEAD_GROUP)  # q, k, v of a head group pooled and quantized
+        blocks = range(rows // TILE)  # 128-row blocks in tile order
+        ctiles = range(globs.x.shape[0] // TILE)  # 128-row tiles of compact rows
+        groups = range(HEADS // HEAD_GROUP)
+        qkv_cols = 4 * HEADS * D // GEMM_BN  # 112 column tiles: q, k, v, gate sections of 28
+        group_cols = lambda g: [s * HEADS * D // GEMM_BN + g * HEAD_GROUP * D // GEMM_BN + j
+                                for s in range(4) for j in range(HEAD_GROUP * D // GEMM_BN)]  # 16 tiles: 4 per section
+
+        # compact row of the first token of each VSA tile; a tile (<= 64 rows) or a block (<= 128) spans <= 2 compact tiles
+        start = [0]
+        for n in globs.tile_sizes[:tiles].tolist():
+            start.append(start[-1] + n)
+        block_ctiles = lambda r: sorted({start[2 * r] // TILE, (start[min(2 * r + 2, tiles)] - 1) // TILE})
+        # QKV of compact tile c signals slots c and c - 1, so slot c covers compact tiles c and c + 1
+        one = lambda names: names[0] if len(names) == 1 else names
+        gate_signal = lambda r: one([("gate", c) for c in block_ctiles(r)])
+        prev_fc2 = lambda c: None if not layered else ("prev_fc2", c) if overlap else ("prev_block",)  # block before
+
+        if overlap:
+            qkv = [(GemmQkv(c, n, f32_bits(p.alpha_qkv[n * GEMM_BN // (HEADS * D)]), 1), ("norm1", c),
+                    one([("qkv", c, g)] + ([("qkv", c - 1, g)] if c else [])))
+                   for g in groups for c in ctiles for n in group_cols(g)]
+            quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0], g),
+                      [("pool", g), ("ready", g)]) for g in groups for r in blocks]
+            # rows in order within a head group, so the out projection of the first rows starts early
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+                       [("sparse", r, h // HEAD_GROUP), ("sparse_all",)])
+                      for g in groups for r in blocks for h in range(g * HEAD_GROUP, (g + 1) * HEAD_GROUP)]
+            gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r, h // HEAD_GROUP), gate_signal(r))
+                    for g in groups for r in blocks for h in range(g * HEAD_GROUP, (g + 1) * HEAD_GROUP)]
+        else:
+            qkv = [(GemmQkv(c, n, f32_bits(p.alpha_qkv[n * GEMM_BN // (HEADS * D)]), 1), ("norm1", c),
+                    one([("qkv", c)] + ([("qkv", c - 1)] if c else [])))
+                   for c in ctiles for n in range(qkv_cols)]
+            quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0]),
+                      [("pool", g), ("ready", g)]) for r in blocks for g in groups]
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+                       [("sparse", r), ("sparse_all",)]) for h in range(HEADS) for r in blocks]
+            gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r), gate_signal(r))
+                    for h in range(HEADS) for r in blocks]
 
         # (stage, [(instruction, slot it waits on, slot it signals)])
         stages = [
-            ("norm1", [(NormModQuant(r, 0, H, f32_bits(p.gsf_qkv), 0), None, ("norm1", r)) for r in blocks]),
-            ("qkv", [(GemmQkv(r, c, f32_bits(p.alpha_qkv[c // HEADS]), cls.FUSED), ("norm1", r), hq(c))
-                     for r in blocks for c in range(4 * HEADS)]),
-            # attention needs both the fp4 q / k / v and the block lists of its head, so select signals once both are in
+            ("norm1", [(NormModQuant(c, 0, H, f32_bits(p.gsf_qkv), 0), prev_fc2(c), ("norm1", c)) for c in ctiles]),
+            ("qkv", qkv),
+            # quant also writes the tile means (VsaPool's work) from the same chunks, so q / k / v are read once
+            # attention needs both the fp4 q / k / v and the block lists of its head, so quant and select signal one slot
+            ("quant", quant),
             ("select", [(VsaSelect(h, b, p.vsa_flags | VsaSelect.SCORES, p.vsa_prefix, p.vsa_spans),
-                         ("hq", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
+                         ("pool", h // HEAD_GROUP), ("ready", h // HEAD_GROUP))
                         for h in range(HEADS) for b in blocks[::SELECT_BLOCKS]]),
-            ("sparse", [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP), ("sparse", r))
-                        for h in range(HEADS) for r in blocks]),
-            ("gate", [(AttnGate(r, h, f32_bits(p.gsf_out)), ("sparse", r), ("gate", r))
-                      for h in range(HEADS) for r in blocks]),
-            ("out", [(GemmOut(r, c, f32_bits(p.alpha_out), 2 * H), ("gate", r), ("out", r))
-                     for r in blocks for c in range(H // TILE)]),
+            ("sparse", sparse),
+            ("gate", gate),
+            ("out", [(GemmOut(c, n, f32_bits(p.alpha_out), 2 * H), ("gate", c), ("out", c))
+                     for c in ctiles for n in range(H // GEMM_BN)]),
             # overwrites packed / scales of norm1: safe, "out" comes after every QKV instruction
-            ("norm2", [(NormModQuant(r, 3 * H, 4 * H, f32_bits(p.gsf_fc1), 1), ("out", r), ("norm2", r)) for r in blocks]),
-            ("fc1", [(GemmFc1(r, c, f32_bits(p.alpha_fc1), f32_bits(p.gsf_fc2)), ("norm2", r), ("fc1", r))
-                     for r in blocks for c in range(2 * FFN // TILE)]),
-            ("fc2", [(GemmFc2(r, c, f32_bits(p.alpha_fc2), 5 * H), ("fc1", r), ("block",))  # the next layer's norm1 waits for the whole block
-                     for r in blocks for c in range(H // TILE)]),
+            ("norm2", [(NormModQuant(c, 3 * H, 4 * H, f32_bits(p.gsf_fc1), 1), ("out", c), ("norm2", c)) for c in ctiles]),
+            ("fc1", [(GemmFc1(c, n, f32_bits(p.alpha_fc1), f32_bits(p.gsf_fc2)), ("norm2", c), ("fc1", c))
+                     for c in ctiles for n in range(2 * FFN // GEMM_BN)]),
+            ("fc2", [(GemmFc2(c, n, f32_bits(p.alpha_fc2), 5 * H), ("fc1", c), [("fc2", c), ("block",)])
+                     for c in ctiles for n in range(H // GEMM_BN)]),
         ]
         names = [name for name, _ in stages]
         assert stop_after_op is None or stop_after_op in names, f"stop_after_op must be one of {names}"
@@ -241,8 +306,11 @@ class DitBlock(ScheduleBuilder):
             stage_nodes = []
             for ins, wait, signal in instructions:
                 ins.wait, ins.signal = wait, signal
-                node = DAG_Node(ins, producers[wait])
-                producers.setdefault(signal, []).append(node)
+                if layered and overlap and name == "quant":  # it overwrites the fp4 q, k, v that the block
+                    ins.wait2 = ("prev_sparse",)  # before's attention may still read; norm1 waits per row tile
+                node = DAG_Node(ins, producers.get(wait, []))
+                for slot in (signal if isinstance(signal, list) else [signal]):
+                    producers.setdefault(slot, []).append(node)
                 stage_nodes.append(node)
             nodes += stage_nodes
             if name == stop_after_op:
@@ -250,43 +318,108 @@ class DitBlock(ScheduleBuilder):
         return nodes, DAG_Node(NoOp(), stage_nodes)
 
 
-def build_layers(models: list[DitBlockModel], timings: bool = True) -> DitBlockGlobals:
-    """One launch that runs len(models) blocks in a row on models[0]'s inputs.
-    Builds the instructions of one block, then copies them per layer and overwrites what differs"""
-    schedule = DitBlock.build(models[0])
-    g = schedule.globs
+# ms of work per instruction by opcode (h3.cuh), measured on four 832x480 blocks in one launch; only the ratios
+# matter to simulate_assign
+DIT_COSTS = {3: 0.29, 9: 0.055, 6: 0.109, 7: 0.052, 8: 0.074, 13: 0.008, 10: 0.070, 11: 0.050, 12: 0.131}
+
+
+def dit_cost(costs: dict | None = None):
+    """costs: {opcode: ms}, optionally {(ATTN_SPARSE, query block): ms} since the key count differs per row"""
+    table = costs or DIT_COSTS
+
+    def cost(ins):
+        if isinstance(ins, AttnSparse) and (ins.opcode(), ins.q_block) in table:
+            return table[(ins.opcode(), ins.q_block)]
+        return table.get(ins.opcode(), 0.0)
+    return cost
+
+
+def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True, costs: dict | None = None):
+    """SM queues of block 0 and of a later block, block 0's instructions and where each simulation ended;
+    mode "sim": simulate_assign, the later block starting from block 0's end; "rr": round robin"""
+    first = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap)[0]]
+    later = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap, layered=True)[0]]
+    sms = globs.sm_count()
+    if mode == "rr":
+        return round_robin_assign_to_sms(first, sms), round_robin_assign_to_sms(later, sms), first, (None, None)
+    cost = dit_cost(costs)
+    q0, end = simulate_assign(first, sms, cost)
+    prev = {("prev_block",): end.slot_time[("block",)], ("prev_sparse",): end.slot_time[("sparse_all",)],
+            **{("prev_fc2", name[1]): t for name, t in end.slot_time.items() if name[0] == "fc2"}}
+    q1, end1 = simulate_assign(later, sms, cost, start=end, slot_ready=prev)
+    return q0, q1, first, (end, end1)
+
+
+def _serialize(queues, slots: dict, counts: dict, device) -> list[torch.Tensor]:
+    """each SM's queue as an [n, 32] int32 tensor, not padded"""
+    return [torch.tensor([serialize_and_pad(ins, slots, counts) for ins in q] or [[0] * 32], dtype=torch.int32,
+                         device=device)[:len(q)] for q in queues]
+
+
+def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = "sim", overlap: bool = True,
+                 costs: dict | None = None) -> DitBlockGlobals:
+    """one launch of len(models) blocks on models[0]'s inputs: block 0's queues, then a later block's queues
+    copied per layer with its own slots, layer and scalars"""
+    g = DitBlock.make_globals(models[0])
     params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
     for name in list(weights[0]):
         setattr(g, name, torch.stack([w.pop(name) for w in weights]))  # pop: 50 layers are 12 GB, so free each copy here
     g.norm_weight_vec = g.norm_weight_vec.flatten(0, 1)  # [2 * layers, 5376]
 
-    tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
-    base, slots = g.instructions, g.barriers.numel() - 1  # [SMs, instructions, 32], barrier slots of one block
-    signal, wait, count = SIGNAL_SLOT_WORD, SIGNAL_SLOT_WORD + 1, SIGNAL_SLOT_WORD + 2
-    is_op = lambda ins: base[..., 0] == ins.opcode()
-    norm1, norm2 = is_op(NormModQuant) & (base[..., 5] == 0), is_op(NormModQuant) & (base[..., 5] == 1)
-    qkv, fc2 = is_op(GemmQkv), is_op(GemmFc2)
-    block_slot, block_count = base[fc2][0, signal].item(), int(fc2.sum())
+    q0, q1, first, ends = layer_queues(g, mode, overlap, costs)
+    slots, counts = assign_slots(first)
+    nslots = len(slots)
+    # a later block's waits on the block before: that block's slot id minus one block of slots, added back per layer
+    for prev, own in ((("prev_block",), ("block",)), (("prev_sparse",), ("sparse_all",))):
+        slots[prev], counts[prev] = slots[own] - nslots, counts[own]
+    for name in [name for name in slots if name[0] == "fc2"]:
+        slots[("prev_fc2", name[1])], counts[("prev_fc2", name[1])] = slots[name] - nslots, counts[name]
+    dev = g.device
+    rows0, rows1 = _serialize(q0, slots, counts, dev), _serialize(q1, slots, counts, dev)
 
-    layers = []
-    for l, p in enumerate(params):
-        assert (p.vsa_flags, p.vsa_spans, p.vsa_prefix) == (params[0].vsa_flags, params[0].vsa_spans, params[0].vsa_prefix)
-        ins = base.clone()
-        ins[..., LAYER_WORD] = l
-        ins[..., signal] += (base[..., signal] > 0) * l * slots  # every layer has its own slots
-        ins[..., wait] += (base[..., count] > 0) * l * slots
-        if l > 0:  # layers share the buffers, so wait for all of the layer before
-            ins[..., wait][norm1] = block_slot + (l - 1) * slots
-            ins[..., count][norm1] = block_count
-        alpha_qkv = torch.tensor([f32_bits(a) for a in p.alpha_qkv], dtype=torch.int32, device=base.device)
-        ins[..., 3][qkv] = alpha_qkv[(base[..., 2][qkv] // HEADS).long()]
-        for mask, word, value in ((norm1, 4, p.gsf_qkv), (is_op(AttnGate), 3, p.gsf_out), (is_op(GemmOut), 3, p.alpha_out),
-                                  (norm2, 4, p.gsf_fc1), (is_op(GemmFc1), 3, p.alpha_fc1), (is_op(GemmFc1), 4, p.gsf_fc2),
-                                  (fc2, 3, p.alpha_fc2)):
-            ins[..., word][mask] = f32_bits(value)
-        layers.append(ins)
-    g.instructions = torch.cat(layers, dim=1)
-    g.timings = torch.zeros(g.instructions.shape[0], g.instructions.shape[1] if timings else 1, g.timings.shape[-1],
-                            dtype=torch.int32, device=base.device)  # 1 row: record nothing past the first instruction
-    g.barriers = torch.zeros(len(models) * slots + 1, dtype=torch.int32, device=base.device)
+    first_rows, later_rows = torch.cat(rows0), torch.cat(rows1)  # SM after SM
+    layers = [_patch_layer(first_rows if l == 0 else later_rows, l, l * nslots, p, params[0])
+              for l, p in enumerate(params)]
+    # SM s runs its part of block 0, then of block 1, ...
+    n0, n1 = [len(q) for q in q0], [len(q) for q in q1]
+    off0, off1 = [0], [0]
+    for a, b in zip(n0, n1):
+        off0.append(off0[-1] + a)
+        off1.append(off1[-1] + b)
+    per_sm = [torch.cat([layers[0][off0[s]:off0[s + 1]]] + [layers[l][off1[s]:off1[s + 1]] for l in range(1, len(layers))])
+              for s in range(len(q0))]
+    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, len(models)
+    g.layer_lens = (n0, n1)  # per SM: instructions of block 0 and of each later block, for first_layers
+    g.layer_end = ends[1] if len(models) > 1 else ends[0]  # simulated end of the last block, None for "rr"
+    set_queues(g, per_sm, len(models) * nslots, timings)
     return g
+
+
+def first_layers(g, n: int) -> torch.Tensor:
+    """build_layers' instructions for the first n blocks, each SM's queue cut after block n - 1"""
+    n0, n1 = g.layer_lens
+    rows = [r[:a + (n - 1) * b] for r, a, b in zip(g.sm_rows, n0, n1)]
+    longest = max(r.shape[0] for r in rows)
+    return torch.stack([torch.cat([r, r.new_zeros(longest - r.shape[0], r.shape[1])]) for r in rows])
+
+
+def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams) -> torch.Tensor:
+    """base's instructions for block `layer`: its slots (ids + shift), weights and scalars"""
+    assert (p.vsa_flags, p.vsa_spans, p.vsa_prefix) == (p0.vsa_flags, p0.vsa_spans, p0.vsa_prefix)
+    signal, wait, count = SIGNAL_SLOT_WORD, SIGNAL_SLOT_WORD + 1, SIGNAL_SLOT_WORD + 2
+    wait2, count2 = WAIT2_SLOT_WORD, WAIT2_SLOT_WORD + 1
+    is_op = lambda ins: base[:, 0] == ins.opcode()
+    norm1, norm2 = is_op(NormModQuant) & (base[:, 5] == 0), is_op(NormModQuant) & (base[:, 5] == 1)
+    qkv = is_op(GemmQkv)
+    ins = base.clone()
+    ins[:, LAYER_WORD] = layer
+    for word, present in ((signal, base[:, signal] > 0), (SIGNAL_SLOT2_WORD, base[:, SIGNAL_SLOT2_WORD] > 0),
+                          (wait, base[:, count] > 0), (wait2, base[:, count2] > 0)):
+        ins[:, word] += present * shift  # every layer has its own slots
+    alpha_qkv = torch.tensor([f32_bits(a) for a in p.alpha_qkv], dtype=torch.int32, device=base.device)
+    ins[:, 3][qkv] = alpha_qkv[(base[:, 2][qkv] * GEMM_BN // (HEADS * D)).long()]
+    for mask, word, value in ((norm1, 4, p.gsf_qkv), (is_op(AttnGate), 3, p.gsf_out), (is_op(GemmOut), 3, p.alpha_out),
+                              (norm2, 4, p.gsf_fc1), (is_op(GemmFc1), 3, p.alpha_fc1), (is_op(GemmFc1), 4, p.gsf_fc2),
+                              (is_op(GemmFc2), 3, p.alpha_fc2)):
+        ins[:, word][mask] = f32_bits(value)
+    return ins

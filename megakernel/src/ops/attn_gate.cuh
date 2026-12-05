@@ -116,7 +116,28 @@ struct AttnGateOp : megakernel::NoOp<config> {
             const int work_pid = s.pid(INPUT_PAGES);
             s.wait_page_ready(work_pid);
             kittens::wait(s.semaphores()[OUT_FULL], 0);
-            if (kittens::laneid() == 0) {
+            const int lane = kittens::laneid();
+            if (s.instruction()[4]) { // compact: tile-order row r goes to o_packed row tile_rows[r], pad rows (-1) dropped
+                auto &work = *reinterpret_cast<work_t *>(s.pages[work_pid].data);
+                const int block = s.instruction()[1], head = s.instruction()[2];
+                uint8_t *packed = reinterpret_cast<uint8_t *>(g.o_packed.raw_ptr);
+                uint8_t *scales = reinterpret_cast<uint8_t *>(g.o_scales.raw_ptr);
+                for (int i = lane; i < 2 * 128; i += 32) { // (chunk, row) pairs
+                    const int c = i / 128, r = i % 128, dst = g.tile_rows.raw_ptr[128 * block + r];
+                    if (dst < 0) continue;
+                    const uint8_t *pk = reinterpret_cast<const uint8_t *>(work.packed[c].data);
+                    const int chunk = 2 * head + c, dr = dst % 128; // 32 bytes of the row, 32-byte swizzled in smem
+                    uint4 *out = reinterpret_cast<uint4 *>(packed + (long long)dst * (H3_ATTN_DIM / 2) + chunk * 32);
+                    out[0] = *reinterpret_cast<const uint4 *>(pk + swz32(r * 32));
+                    out[1] = *reinterpret_cast<const uint4 *>(pk + swz32(r * 32 + 16));
+                    const uint8_t *sf = reinterpret_cast<const uint8_t *>(&work.scales[c]); // 4 scales of row r, 128x4 swizzle
+                    *reinterpret_cast<uint32_t *>(scales + ((long long)(dst / 128) * O_CHUNKS + chunk) * 512 + (dr % 32) * 16 + (dr / 32) * 4) =
+                        *reinterpret_cast<const uint32_t *>(sf + (r % 32) * 16 + (r / 32) * 4);
+                }
+                __threadfence(); // plain global stores of every lane, ordered before lane 0's release
+                __syncwarp();
+                if (lane == 0) signal_done(g, s);
+            } else if (lane == 0) {
                 auto &work = *reinterpret_cast<work_t *>(s.pages[work_pid].data);
                 const int block = s.instruction()[1], head = s.instruction()[2];
                 for (int c = 0; c < 2; ++c) {

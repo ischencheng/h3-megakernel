@@ -21,9 +21,17 @@ struct default_config {
     // How many semaphores are available for dynamic use?
     static constexpr int DYNAMIC_SEMAPHORES = 32;
 
-    // One controller warp, one load warp, one store warp, and one mma warp.
-    static constexpr int NUM_CONSUMER_WARPS = 8; // 
-    static constexpr int NUM_WARPS = 4 + NUM_CONSUMER_WARPS;
+    // Registers: the launch bounds split 64K registers evenly over the block's threads (168 each for 12 warps). With
+    // SETMAXNREG the 4 producer warps (load, store, launch, control) give registers to the 8 consumer warps (224 each);
+    // without it there is no launcher warp (sm_120 has no tcgen05, so it has nothing to launch) and 11 warps get 184.
+    // ptxas ignores setmaxnreg if the kernel makes an extern call (C7506), see tma.cuh
+#ifdef MK_NO_SETMAXNREG
+    static constexpr bool SETMAXNREG = false;
+#else
+    static constexpr bool SETMAXNREG = true;
+#endif
+    static constexpr int NUM_CONSUMER_WARPS = 8;
+    static constexpr int NUM_WARPS = (SETMAXNREG ? 4 : 3) + NUM_CONSUMER_WARPS;
     static constexpr int NUM_THREADS = NUM_WARPS * ::kittens::WARP_THREADS;
     static constexpr int NUM_BLOCKS = 1;
     static constexpr int CLUSTER_BLOCKS = 1;
@@ -49,8 +57,8 @@ struct default_config {
 
     static constexpr int GMEM_SPIN_LOOP_SLEEP_NANOS = 20;
 
-    static constexpr int CONSUMER_REGISTERS = 216;
-    static constexpr int NON_CONSUMER_REGISTERS = 64;
+    static constexpr int CONSUMER_REGISTERS = 224; // 8 x 224 + 4 x 56 = 12 x 168, the launch-bounds share
+    static constexpr int NON_CONSUMER_REGISTERS = 56;
 };
 template <typename config>
 using instruction_layout = kittens::gl<int, 1, -1, -1, config::INSTRUCTION_WIDTH>;

@@ -104,6 +104,21 @@ DUMMIES = {
     "dec_gate": ((2, 2048), torch.float32),
     "dec_cos": ((128, 48), torch.float32),
     "dec_sin": ((128, 48), torch.float32),
+    "row_map": ((1,), torch.int32),
+    "tile_rows": ((1,), torch.int32),
+    "head_norm": ((1, H), torch.bfloat16),
+    "head_table": ((1, 2 * H), torch.float32),
+    "head_index": ((128,), torch.int32),
+    "head_w": ((2 * 96, H), torch.bfloat16),
+    "head_b": ((96,), torch.float32),
+    "head_v": ((128, 96), torch.float32),
+    "din_vidx": ((128, 24), torch.int32),
+    "din_lidx": ((128, 24), torch.int32),
+    "din_latents": ((1, 96), torch.float32),
+    "din_params": ((49,), torch.float32),
+    "din_conv": ((24, 25), torch.float32),
+    "din_proj": ((2048, 25), torch.float32),
+    "din_reg": ((5, 2048), torch.float32),
 }
 
 
@@ -180,6 +195,21 @@ class H3Globals(BaseGlobals):
     dec_gate: Tensor | None = None
     dec_cos: Tensor | None = None
     dec_sin: Tensor | None = None
+    row_map: Tensor | None = None
+    tile_rows: Tensor | None = None
+    head_norm: Tensor | None = None
+    head_table: Tensor | None = None
+    head_index: Tensor | None = None
+    head_w: Tensor | None = None
+    head_b: Tensor | None = None
+    head_v: Tensor | None = None
+    din_vidx: Tensor | None = None
+    din_lidx: Tensor | None = None
+    din_latents: Tensor | None = None
+    din_params: Tensor | None = None
+    din_conv: Tensor | None = None
+    din_proj: Tensor | None = None
+    din_reg: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -201,6 +231,7 @@ class Instruction:
     # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
     signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
+    wait2 = None   # a second slot to wait on, or None
 
     @classmethod
     def opcode(cls) -> int:
@@ -293,14 +324,15 @@ class NormModQuant(Instruction):
 
 
 OPCODE_GEMM = 4  # must match megakernel/src/h3.cuh
+GEMM_BN = 256  # output columns per GEMM instruction, GemmT::BN in ops/gemm.cuh
 
 
 @dataclass
 class Gemm(Instruction):
-    """GemmOp: one 128x128 tile of C = A @ B.T, A = packed, B = w_packed (NVFP4)"""
+    """GemmOp: one 128x256 tile of C = A @ B.T, A = packed, B = w_packed (NVFP4)"""
 
     row_tile: int    # s.instruction()[1]: 128-row tile of A / C
-    col_tile: int    # s.instruction()[2]: 128-row tile of B = 128-col tile of C
+    col_tile: int    # s.instruction()[2]: 256-row tile of B = 256-col tile of C
     alpha_bits: int  # s.instruction()[3]: float32 bits of 1 / (gsf_A * gsf_B)
 
     @classmethod
@@ -320,10 +352,9 @@ OPCODE_GEMM_QKV = 9  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmQkv(Gemm):
-    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 56 picks which"""
+    """GemmQkvOp: Gemm whose epilogue does QK-norm + RoPE and writes q, k, v, gate; col_tile / 28 picks which"""
 
-    fused: int = 0  # s.instruction()[4]: bit 0 pools and quantizes q, k, v in the epilogue, bit 1 skips their bf16 store
-    FUSE_POOL_QUANT, SKIP_QKV_STORE = 1, 2
+    scatter: int = 0  # s.instruction()[4]: 1 = A rows are compact, row r goes to q/k/v/gate row row_map[r]
 
     @classmethod
     def opcode(cls) -> int:
@@ -349,8 +380,8 @@ OPCODE_GEMM_FC1 = 11  # must match megakernel/src/h3.cuh
 
 @dataclass
 class GemmFc1(Gemm):
-    """GemmFc1Op: C = y @ W_fc1.T for 64 value | 64 gate rows of the repacked W_fc1,
-    epilogue value * silu(gate) -> NVFP4 chunk col_tile of ffn_packed / ffn_scales"""
+    """GemmFc1Op: C = y @ W_fc1.T for two 128-row tiles of 64 value | 64 gate rows of the repacked W_fc1,
+    epilogue value * silu(gate) -> NVFP4 chunks 2 col_tile, 2 col_tile + 1 of ffn_packed / ffn_scales"""
 
     gsf_bits: int  # s.instruction()[4]: float32 bits of the fc_out input global scale
 
@@ -373,6 +404,7 @@ class GemmFc2(GemmOut):
 
 OPCODE_VSA_POOL = 5  # must match megakernel/src/h3.cuh
 VSA_Q, VSA_K, VSA_V = 1, 2, 4  # tensor bits of VsaPool
+VSA_POOL = 8  # AttnQuant: also write the tile means VsaPool writes
 
 
 # VsaPoolOp in ops/vsa_pool.cuh: mean of one 64-token tile of q, k or v for a range of heads
@@ -490,6 +522,7 @@ class AttnGate(Instruction):
     block: int     # s.instruction()[1]
     head: int      # s.instruction()[2]
     gsf_bits: int  # s.instruction()[3]: float32 bits of the to_out input global scale
+    compact: int = 0  # s.instruction()[4]: 1 = write o_packed / o_scales row tile_rows[r], skipping pad rows
 
     @classmethod
     def opcode(cls) -> int:
@@ -576,3 +609,32 @@ class DecAttn(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 2
+
+
+OPCODE_DIT_HEAD = 17  # must match megakernel/src/h3.cuh
+
+
+# DitHeadOp in ops/dit_head.cuh: norm_out and proj_out of 128 compact rows of x into head_v
+@dataclass
+class DitHead(Instruction):
+    row_tile: int  # s.instruction()[1]
+    eps: int       # s.instruction()[2]: norm_out eps as float32 bits
+    twice: int = 0  # s.instruction()[3]: 1 = RMSNorm rounds to bf16 before its weight too (torch's composite rms_norm)
+    promote: int = 1  # s.instruction()[4]: 1 = x * (1 + scale) + shift in fp32 (the table is fp16 or fp32), 0 = in bf16
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DIT_HEAD
+
+
+OPCODE_DEC_INPUT = 18  # must match megakernel/src/h3.cuh
+
+
+# DecInputOp in ops/dec_input.cuh: 128 rows of the video decoder's input from head_v
+@dataclass
+class DecInput(Instruction):
+    row0: int  # s.instruction()[1]
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_INPUT

@@ -1,4 +1,5 @@
-// nvfp4 quantization of q, k and v in the layouts fastvideo's sparse fp4 attention reads
+// nvfp4 quantization of q, k and v in the layouts fastvideo's sparse fp4 attention reads, and with bit 3 of the tensors
+// word the tile means VsaPool computes (each chunk is one tile of one head), from the same shared-memory chunk
 
 #pragma once
 #include <cuda_fp8.h>
@@ -9,8 +10,9 @@ struct AttnQuantOp : megakernel::NoOp<config> {
     static constexpr int PAGES = config::NUM_PAGES; // every page is in the input ring
     using chunk_t = kittens::st_bf<VSA_TILE, H3_HEAD_DIM>; // 64 tokens of one head, 16 KB
 
-    // instruction: [opcode, 128-token block, first head, heads, tensors (bit 0 q, bit 1 k, bit 2 v)]
-    __device__ static inline int num_chunks(const int *ins) { return 2 * __popc(ins[4]) * ins[3]; }
+    // instruction: [opcode, 128-token block, first head, heads, tensors (bit 0 q, bit 1 k, bit 2 v, bit 3 pool too)]
+    static constexpr int POOL = 8;
+    __device__ static inline int num_chunks(const int *ins) { return 2 * __popc(ins[4] & 7) * ins[3]; }
 
     // 0 q, 1 k, 2 v for the j-th set bit
     __device__ static inline int nth_tensor(int bits, int j) {
@@ -120,6 +122,8 @@ struct AttnQuantOp : megakernel::NoOp<config> {
             const int n = num_chunks(s.instruction());
             const int tid = threadIdx.x;
             const size_t tokens = g.q.rows(); // padded to a multiple of 128
+            const bool pool = bits & POOL;
+            float2 *part = reinterpret_cast<float2 *>(s.scratch()); // pool: 2 buffers of [4][64] float2, as VsaPool
 
             for (int i = 0; i < n; ++i) {
                 const int slot = i % PAGES, pid = s.pid(slot);
@@ -152,10 +156,42 @@ struct AttnQuantOp : megakernel::NoOp<config> {
                         for (int e = 0; e < 16; ++e) x[j][e] = __bfloat162float(chunk[make_int2(16 * grp + e, d)]);
                     }
                 }
+                // pool: thread t sums columns 2 (t % 64), +1 over rows 16 (t / 64) .. +15, pad rows skipped (VsaPool's order)
+                const int tile = 2 * blk + i % 2, valid = pool ? g.tile_sizes.raw_ptr[tile] : 0;
+                float2 acc = {0.0f, 0.0f};
+                if (pool) {
+                    const int cp = tid % 64, rq = tid / 64;
+                    #pragma unroll
+                    for (int r = 16 * rq; r < 16 * rq + 16; ++r) {
+                        if (r < valid) {
+                            const float2 v = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(chunk.idx(chunk.data, make_int2(r, 2 * cp))));
+                            acc.x += v.x;
+                            acc.y += v.y;
+                        }
+                    }
+                }
                 fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[PAGES + slot]); // empty
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last chunk in this page
+                if (pool) { // the 4 row parts added by 64 threads, as VsaPool; a tile past the last one (valid 0) is skipped
+                    const int cp = tid % 64, rq = tid / 64;
+                    float2 *buf = part + (i & 1) * 256; // the other buffer may still be read
+                    buf[rq * 64 + cp] = acc;
+                    kittens::group<config::NUM_CONSUMER_WARPS>::sync(1);
+                    if (tid < 64 && valid > 0) {
+                        float2 sum = buf[cp];
+                        #pragma unroll
+                        for (int q = 1; q < 4; ++q) {
+                            sum.x += buf[q * 64 + cp].x;
+                            sum.y += buf[q * 64 + cp].y;
+                        }
+                        sum.x = sum.x / float(valid);
+                        sum.y = sum.y / float(valid);
+                        const auto &dst = t == 0 ? g.q_pooled : (t == 1 ? g.k_pooled : g.v_pooled);
+                        reinterpret_cast<float2 *>(dst.raw_ptr + ((size_t)h * dst.rows() + tile) * H3_HEAD_DIM)[cp] = sum;
+                    }
+                }
 
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {

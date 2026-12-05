@@ -1,15 +1,44 @@
 /*
-NVFP4 GEMM: one 128x128 tile of C = A @ B.T, A = packed/scales, B = w_packed/w_scales
+NVFP4 GEMM: one 128x256 tile of C = A @ B.T per instruction, A = packed/scales, B = w_packed/w_scales
+Every one of the 5 pages holds one 64-deep K-step (A 4 KB | B 8 KB | SFA 512 B | SFB 1 KB), so 5 K-steps are in flight.
+8 consumer warps in 4 (rows) x 2 (cols) of 32x128: a warp holds whole 128-column heads, so the epilogues (QK-norm + RoPE,
+SwiGLU + NVFP4, gated residual) run on the accumulators in registers and store straight to global memory.
 */
 
 #pragma once
 #include "../h3.cuh"
 #include "norm_mod_quant.cuh" // NormModQuantOp::rcp_approx, cuda_fp4.h
-#include "attn_quant.cuh" // AttnQuantOp's fp4 helpers, for the fused QKV epilogue
 #include <cute/arch/mma_sm120.hpp> // NVFP4 block-scaled mma.sync
 #include <tuple>
 
 using fp4_mma = cute::SM120::BLOCKSCALED::SM120_16x8x64_TN_VS<cutlass::float_e2m1_t, cutlass::float_e2m1_t, float, cutlass::float_ue4m3_t, 16>;
+
+// byte offset in a 32-byte-row tile with TK's 32-byte swizzle (st_fp8e4m3<rows, 32>, as TMA writes it): bit 7 into bit 4
+__device__ static inline uint32_t swz32(uint32_t off) { return off ^ (((off >> 7) & 1) << 4); }
+
+// shared-memory loads by 32-bit address, so the compiler emits LDSM / LDS instead of generic loads
+__device__ static inline void ldsm_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+__device__ static inline uint32_t lds_b32(uint32_t addr) {
+    uint32_t v;
+    asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(addr));
+    return v;
+}
+__device__ static inline void lds_b64(uint32_t &lo, uint32_t &hi, uint32_t addr) {
+    asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];" : "=r"(lo), "=r"(hi) : "r"(addr));
+}
+
+// mbarrier arrive by every calling thread (kittens::arrive is lane 0 only)
+__device__ static inline void arrive_all(kittens::semaphore &sem) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&sem))) : "memory");
+}
+
+__device__ static inline float2 bf16x2_at(const kittens::bf16 *p) { // two bf16 from global as fp32
+    return __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(p));
+}
+__device__ static inline float2 round_bf16(float2 v) { return __bfloat1622float2(__float22bfloat162_rn(v)); }
 
 // OPCODE picks the epilogue: OPCODE_GEMM = plain bf16 C, OPCODE_GEMM_QKV = QK-norm + RoPE into q, k, v,
 // OPCODE_GEMM_OUT = gated residual into x, OPCODE_GEMM_FC1 = SwiGLU + NVFP4 into ffn_packed / ffn_scales
@@ -19,6 +48,9 @@ struct GemmT : megakernel::NoOp<config> {
     static constexpr bool RESIDUAL = OPCODE == OPCODE_GEMM_OUT || OPCODE == OPCODE_GEMM_FC2; // gated residual epilogue
     static constexpr int K_STEPS = (OPCODE == OPCODE_GEMM_OUT ? H3_ATTN_DIM
                                     : OPCODE == OPCODE_GEMM_FC2 ? H3_FFN_DIM : HIDDEN_DIM) / CHUNK_COLS; // 64-wide K-steps
+    static constexpr int BN = 256; // output columns per instruction: col_tile = 256-column tile of C
+    static constexpr int STAGES = config::NUM_PAGES; // K-step i in logical page i % 5
+    static constexpr int A_OFF = 0, B_OFF = 4096, SFA_OFF = 12288, SFB_OFF = 12800; // page layout, 13.5 KB of 16
 
     // A, SFA, B, SFB for this GEMM
     template <typename globals>
@@ -29,25 +61,8 @@ struct GemmT : megakernel::NoOp<config> {
         else return std::tie(g.packed, g.scales, g.w_packed, g.w_scales);
     }
 
-    // SwiGLU on this warp's 16 rows of a staged half: [value 64 | gate 64] -> value * gate * sigmoid(gate)
-    // same math as minimax_h3_swiglu (FastVideo minimax_h3_fusions/swiglu.py): fp32 from the bf16 fc_in output, bf16 once
-    static __device__ void swiglu(kittens::st_bf<64, 128> &out, kittens::rt_fl<16, 64> &act) {
-        kittens::rt_fl<16, 128> y;
-        kittens::warp::load(y, out.template subtile<16, 128>({kittens::warpid() % 4, 0}));
-        kittens::rt_fl<16, 64> gate, sig;
-        for (int j = 0; j < 4; j++) act.tiles[0][j] = y.tiles[0][j], gate.tiles[0][j] = y.tiles[0][j + 4];
-        kittens::warp::mul(sig, gate, -1.f);
-        kittens::warp::exp(sig, sig);
-        kittens::warp::add(sig, sig, 1.f);
-        kittens::warp::div(sig, gate, sig); // silu(gate) = gate / (1 + exp(-gate))
-        kittens::warp::mul(act, act, sig);
-        kittens::rt_bf<16, 64> rounded; // the bf16 SwiGLU output fc_out quantizes
-        kittens::warp::copy(rounded, act);
-        kittens::warp::copy(act, rounded);
-    }
-
     // NVFP4 quantize this warp's 16 rows x 64 cols (tile rows 16w..16w+15) into the packed tile and 128x4-swizzled scales
-    // same recipe as NormModQuantOp (FlashInfer cvt_warp_fp16_to_fp4): e4m3 scale = gsf * amax16 / 6
+    // same recipe as NormModQuantOp (FlashInfer cvt_warp_fp16_to_fp4): e4m3 scale = gsf * amax16 / 6. Used by AttnGate
     static __device__ void fp4_quant(const kittens::rt_fl<16, 64> &act, float global_sf,
                                      kittens::st_fp8e4m3<128, CHUNK_COLS / 2> &pk, uint8_t *sf) {
         const int lane = kittens::laneid();
@@ -78,442 +93,285 @@ struct GemmT : megakernel::NoOp<config> {
         }
     }
 
-    // per-head RMSNorm, then RoPE on the first 96 channels, in place on a staged 64-row half
+    // Accumulator layout of a warp: acc[m][n][e], m = 16-row block, n = 8-col block of the warp's 128 columns;
+    // e = 0, 1: row gid, cols 8n + 2 tid, +1; e = 2, 3: row gid + 8. A row "slot" (m, h) = row 16m + gid + 8h of the warp.
+
+    // per-head RMSNorm, then RoPE on the first 96 channels, on one row slot (the warp's 128 columns = one head)
     // same math as fused_qknorm_rope (FastVideo minimax_h3_fusions/qknorm_rope.py): fp32 from the bf16 GEMM output
     template <typename globals>
-    static __device__ void qk_norm_rope(const globals &g, megakernel::state<config> &s,
-                                        kittens::st_bf<64, 128> &out, int half) {
-        const int section = s.instruction()[2] / H3_NUM_ATTENTION_HEADS; // 0 q, 1 k, 2 v, 3 gate
-        if (section >= 2) return; // v and gate pass through
-        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // all 8 warps' columns of this half are staged
-        if (kittens::warpid() >= 4) return; // warps 0-3 each take 16 full rows (a whole head)
-
-        kittens::rt_fl<16, 128> y;
-        kittens::group<4>::load(y, out); // warp w gets rows 16w..16w+15
-
-        // RMSNorm: y * rsqrt(mean(y^2) + eps) * weight
-        kittens::rt_fl<16, 128> sq;
-        kittens::rt_fl<16, 128>::col_vec inv_rms; // one value per row
-        kittens::warp::mul(sq, y, y);
-        kittens::warp::row_sum(inv_rms, sq);
-        for (int o = 0; o < inv_rms.outer_dim; ++o) // no vector rsqrt in TK, same loop as the norm op
-            for (int n = 0; n < inv_rms.inner_dim; ++n) {
-                inv_rms.data[o][n].x = rsqrtf(inv_rms.data[o][n].x / H3_HEAD_DIM + NORM_EPS);
-                inv_rms.data[o][n].y = rsqrtf(inv_rms.data[o][n].y / H3_HEAD_DIM + NORM_EPS);
-            }
-        kittens::warp::mul_row(y, y, inv_rms);
-        kittens::rt_fl<16, 128>::row_vec wv; // one weight per column
-        kittens::warp::load(wv, section == 0 ? g.q_norm_weight : g.k_norm_weight, {0, 0, s.instruction()[LAYER_WORD], 0});
-        kittens::warp::mul_col(y, y, wv);
-
-        // RoPE (rotate half): x1 = cols 0-47, x2 = cols 48-95, cols 96-127 unchanged
+    static __device__ void qk_norm_rope(const globals &g, float2 (&y)[16], int row, const kittens::bf16 *norm_w) {
+        const int tid = kittens::laneid() % 4;
+        float ss = 0.f;
+        #pragma unroll
+        for (int n = 0; n < 16; n++) ss += y[n].x * y[n].x + y[n].y * y[n].y;
+        ss += __shfl_xor_sync(0xffffffff, ss, 1);
+        ss += __shfl_xor_sync(0xffffffff, ss, 2);
+        const float inv = rsqrtf(ss / H3_HEAD_DIM + NORM_EPS);
+        #pragma unroll
+        for (int n = 0; n < 16; n++) {
+            const float2 w = bf16x2_at(norm_w + 8 * n + 2 * tid);
+            y[n].x = y[n].x * inv * w.x, y[n].y = y[n].y * inv * w.y;
+        }
+        // RoPE (rotate half): x1 = cols 0-47 (n 0-5), x2 = cols 48-95 (n 6-11), cols 96-127 unchanged
         //   x1' = x1 * cos[0:48] - x2 * sin[0:48],  x2' = x2 * cos[48:96] + x1 * sin[48:96]
-        // 48 cols = 3 register subtiles, so x1 is subtiles 0-2 of y and x2 is subtiles 3-5
-        kittens::rt_fl<16, 48> x1, x2, c1, c2, s1, s2, t;
-        for (int j = 0; j < 3; j++) x1.tiles[0][j] = y.tiles[0][j], x2.tiles[0][j] = y.tiles[0][j + 3];
-        const int row16 = (128 * s.instruction()[1] + 64 * half) / 16 + kittens::warpid(); // this warp's tokens, in 16-row units
-        kittens::warp::load(c1, g.rope_cos, {0, 0, row16, 0});
-        kittens::warp::load(c2, g.rope_cos, {0, 0, row16, 1});
-        kittens::warp::load(s1, g.rope_sin, {0, 0, row16, 0});
-        kittens::warp::load(s2, g.rope_sin, {0, 0, row16, 1});
-        kittens::warp::mul(c1, x1, c1);  // x1 cos
-        kittens::warp::mul(t, x2, s1);   // x2 sin
-        kittens::warp::sub(c1, c1, t);   // x1'
-        kittens::warp::mul(c2, x2, c2);  // x2 cos
-        kittens::warp::mul(t, x1, s2);   // x1 sin
-        kittens::warp::add(c2, c2, t);   // x2'
-        for (int j = 0; j < 3; j++) y.tiles[0][j] = c1.tiles[0][j], y.tiles[0][j + 3] = c2.tiles[0][j];
-
-        kittens::group<4>::store(out, y); // fp32 -> bf16 back into the staged half
-        __syncwarp();
+        const kittens::bf16 *cos = g.rope_cos.raw_ptr + (long long)row * H3_ROPE_DIM + 2 * tid;
+        const kittens::bf16 *sin = g.rope_sin.raw_ptr + (long long)row * H3_ROPE_DIM + 2 * tid;
+        #pragma unroll
+        for (int n = 0; n < 6; n++) {
+            const float2 c1 = bf16x2_at(cos + 8 * n), c2 = bf16x2_at(cos + 48 + 8 * n);
+            const float2 s1 = bf16x2_at(sin + 8 * n), s2 = bf16x2_at(sin + 48 + 8 * n);
+            const float2 x1 = y[n], x2 = y[n + 6];
+            y[n] = make_float2(x1.x * c1.x - x2.x * s1.x, x1.y * c1.y - x2.y * s1.y);
+            y[n + 6] = make_float2(x2.x * c2.x + x1.x * s2.x, x2.y * c2.y + x1.y * s2.y);
+        }
     }
-
-    // QKV word 4: bit 0 pools and quantizes q, k, v in the epilogue (VsaPoolOp, AttnQuantOp numerics), bit 1 skips their bf16 store
-    static constexpr int FUSE_POOL_QUANT = 1, SKIP_QKV_STORE = 2;
-
-    // the staged, normed 64-row half is one VSA tile of one head: its mean over valid rows, and its fp4 for attention
-    template <typename globals>
-    static __device__ void pool_quant(const globals &g, megakernel::state<config> &s, kittens::st_bf<64, 128> &out, int half) {
-        const int col_tile = s.instruction()[2], t = col_tile / H3_NUM_ATTENTION_HEADS, h = col_tile % H3_NUM_ATTENTION_HEADS;
-        if (t >= 3) return; // gate
-        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // the half is staged and normed
-        const int tid = threadIdx.x, tile = 2 * s.instruction()[1] + half, tiles = g.q_pooled.rows();
-
-        const int cp = tid % 64, rq = tid / 64;
-        float2 *part = reinterpret_cast<float2 *>(s.scratch()) + half * 256;
-        const int valid = tile < tiles ? g.tile_sizes.raw_ptr[tile] : 0;
-        float2 acc = {0.0f, 0.0f};
-        #pragma unroll
-        for (int r = 16 * rq; r < 16 * rq + 16; ++r) {
-            if (r < valid) {
-                const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(out.idx(out.data, make_int2(r, 2 * cp))));
-                acc.x += x.x;
-                acc.y += x.y;
-            }
-        }
-        part[rq * 64 + cp] = acc;
-
-        const size_t tokens = g.q_fp4.rows();
-        const int tok0 = 128 * s.instruction()[1] + 64 * half;
-        float x[2][16];
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            if (t < 2) {
-                const int u = tid + 256 * j, r = u / 8, c = u % 8;
-                const int l = r % 32; // k rows are permuted within groups of 32
-                const int src = t == 0 ? r : r - l + (l / 8) * 2 + (l % 8) / 2 * 8 + l % 2;
-                #pragma unroll
-                for (int e = 0; e < 16; e += 8) {
-                    const uint4 raw = *reinterpret_cast<const uint4 *>(out.idx(out.data, make_int2(src, 16 * c + e)));
-                    const __nv_bfloat162 *b = reinterpret_cast<const __nv_bfloat162 *>(&raw);
-                    #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const float2 f = __bfloat1622float2(b[p]);
-                        x[j][e + 2 * p] = f.x;
-                        x[j][e + 2 * p + 1] = f.y;
-                    }
-                }
-            } else {
-                const int d = tid % 128, grp = 2 * (tid / 128) + j;
-                #pragma unroll
-                for (int e = 0; e < 16; ++e) x[j][e] = __bfloat162float(out[make_int2(16 * grp + e, d)]);
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            float amax = 0.0f;
-            #pragma unroll
-            for (int e = 0; e < 16; ++e) amax = fmaxf(amax, fabsf(x[j][e]));
-            const uint8_t sf = AttnQuantOp::scale_of(amax);
-            const uint2 packed = AttnQuantOp::to_e2m1(x[j], AttnQuantOp::inv_scale(sf));
-            if (t < 2) {
-                const int u = tid + 256 * j, r = u / 8, c = u % 8;
-                uint8_t *fp4 = reinterpret_cast<uint8_t *>((t == 0 ? g.q_fp4 : g.k_fp4).raw_ptr);
-                uint8_t *sfs = reinterpret_cast<uint8_t *>((t == 0 ? g.q_sf : g.k_sf).raw_ptr);
-                *reinterpret_cast<uint2 *>(fp4 + (h * tokens + tok0 + r) * (H3_HEAD_DIM / 2) + 8 * c) = packed;
-                sfs[(h * tokens + tok0) * (H3_HEAD_DIM / 16) + AttnQuantOp::sf_offset(r, c)] = sf;
-            } else {
-                const int d = tid % 128, tok = tok0 + 16 * (2 * (tid / 128) + j);
-                uint8_t *fp4 = reinterpret_cast<uint8_t *>(g.v_fp4.raw_ptr);
-                uint8_t *sfs = reinterpret_cast<uint8_t *>(g.v_sf.raw_ptr);
-                *reinterpret_cast<uint2 *>(fp4 + ((size_t)h * H3_HEAD_DIM + d) * (tokens / 2) + tok / 2) = packed;
-                sfs[((size_t)h * H3_HEAD_DIM + d - d % 64) * (tokens / 16) + AttnQuantOp::sf_offset(d, tok / 16)] = sf;
-            }
-        }
-
-        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // every part is written
-        if (tid < 64 && tile < tiles) {
-            float2 sum = part[cp];
-            #pragma unroll
-            for (int q = 1; q < 4; ++q) {
-                sum.x += part[q * 64 + cp].x;
-                sum.y += part[q * 64 + cp].y;
-            }
-            sum.x = sum.x / float(valid);
-            sum.y = sum.y / float(valid);
-            const auto &dst = t == 0 ? g.q_pooled : (t == 1 ? g.k_pooled : g.v_pooled);
-            reinterpret_cast<float2 *>(dst.raw_ptr + ((size_t)h * dst.rows() + tile) * H3_HEAD_DIM)[cp] = sum;
-        }
-        __threadfence(); // before the storer's release of this instruction
-    }
-
-    // a stage is 128 of K: A 128x64 B | B 128x64 B in one page, its four 512 B scale chunks in the scales page
-    static constexpr int STAGES = 3, SF_LID = 3, OUT_LID = 4;
-    static constexpr int K_STAGES = K_STEPS / 2;
-    static constexpr int SF_BYTES = 2048; // per stage: SFA k0, SFA k1, SFB k0, SFB k1
-    static constexpr int FULL = 0, EMPTY = STAGES, OUT_FULL = 2 * STAGES, OUT_EMPTY = 2 * STAGES + 1,
-                         X_FULL = 2 * STAGES + 2, // RESIDUAL: x's two 64-row halves, in the staging page and the scales page
-                         OUT_FULL1 = 2 * STAGES + 4; // RESIDUAL: half 1 staged, apart from half 0 as nothing orders the halves
-    using half_t = kittens::st_bf<64, 128>;
-    static_assert(K_STEPS % 2 == 0 && K_STAGES >= STAGES);
-    using stage_t = kittens::st_fp8e4m3<128, CHUNK_COLS>; // 128 rows x 64 bytes (128 fp4)
 
     struct controller {
         template <typename globals>
-        static __device__ int
-        release_lid(const globals &g,
-                    typename config::instruction_t &instruction, int &query) {
-            if constexpr (RESIDUAL) { // the scales page holds x's second half until the store: hand it out late
-                if (query == OUT_LID) return OUT_LID;
-                if (query == 2) return SF_LID;
-                return (K_STAGES - STAGES + (query == 3 ? 2 : query)) % STAGES;
-            }
-            if (query >= STAGES) return query; // scales page, then the staging page
-            return (K_STAGES - STAGES + query) % STAGES; // data pages in the order of the last stages
+        static __device__ int release_lid(const globals &g, typename config::instruction_t &instruction, int &query) {
+            return (K_STEPS + query) % STAGES; // pages in the order of their last K-step
         }
         template <typename globals>
-        static __device__ int init_semaphores(const globals &g,
-                                              megakernel::state<config> &s) {
+        static __device__ int init_semaphores(const globals &g, megakernel::state<config> &s) {
             #pragma unroll
             for (int i = 0; i < STAGES; ++i) {
-                kittens::init_semaphore(s.semaphores()[FULL + i], 1); // tile is ready, full of data for gemm
-                kittens::init_semaphore(s.semaphores()[EMPTY + i], config::NUM_CONSUMER_WARPS); // tile released computation complete in consumer
+                kittens::init_semaphore(s.semaphores()[i], 1); // full: the K-step landed
+                kittens::init_semaphore(s.semaphores()[STAGES + i], config::NUM_CONSUMER_WARPS * kittens::WARP_THREADS); // empty: every consumer thread is done with it
             }
-            kittens::init_semaphore(s.semaphores()[OUT_FULL], config::NUM_CONSUMER_WARPS); // a 64-row half is staged
-            kittens::init_semaphore(s.semaphores()[OUT_EMPTY], 1); // storer done reading
-            kittens::init_semaphore(s.semaphores()[X_FULL], 1);
-            kittens::init_semaphore(s.semaphores()[X_FULL + 1], 1);
-            kittens::init_semaphore(s.semaphores()[OUT_FULL1], config::NUM_CONSUMER_WARPS);
-            return 2 * STAGES + 5;
+            return 2 * STAGES;
         }
     };
 
     struct loader {
         template <typename globals>
-        static __device__ void load_b(const globals &g, megakernel::state<config> &s, int i, uint8_t *page, uint8_t *sf) {
-            const auto &[A, SFA, B, SFB] = operands(g);
-            const int layer = s.instruction()[LAYER_WORD], col_tile = s.instruction()[2]; // B is this layer's weight
-            megakernel::tma::load_async(*reinterpret_cast<stage_t *>(page + 8192), B, {0, layer, col_tile, i}, s.semaphores()[FULL + i % STAGES]);
-            #pragma unroll
-            for (int k = 0; k < 2; ++k)
-                megakernel::tma::load_async(*reinterpret_cast<kittens::sv_bf<256> *>(sf + 1024 + 512 * k), SFB,
-                                            {0, layer, col_tile * K_STEPS + 2 * i + k, 0}, s.semaphores()[FULL + i % STAGES]);
-        }
-        template <typename globals>
-        static __device__ void load_a(const globals &g, megakernel::state<config> &s, int i, uint8_t *page, uint8_t *sf) {
-            const auto &[A, SFA, B, SFB] = operands(g);
-            const int row_tile = s.instruction()[1];
-            megakernel::tma::load_async(*reinterpret_cast<stage_t *>(page), A, {0, 0, row_tile, i}, s.semaphores()[FULL + i % STAGES]);
-            #pragma unroll
-            for (int k = 0; k < 2; ++k)
-                megakernel::tma::load_async(*reinterpret_cast<kittens::sv_bf<256> *>(sf + 512 * k), SFA,
-                                            {0, 0, row_tile * K_STEPS + 2 * i + k, 0}, s.semaphores()[FULL + i % STAGES]);
-        }
-
-        template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             if (kittens::laneid() != 0) return; // one thread issues every block load
-            const int sf_pid = s.pid(SF_LID);
-            uint8_t *sf = reinterpret_cast<uint8_t *>(s.pages[sf_pid].data);
-            auto page = [&](int i) { return reinterpret_cast<uint8_t *>(s.pages[s.pid(i % STAGES)].data); };
-            constexpr uint32_t BYTES = 2 * sizeof(stage_t) + 4 * 512;
-            // weights do not depend on earlier instructions: fetch them before waiting on the producers
-            s.wait_page_ready(sf_pid);
-            #pragma unroll
-            for (int i = 0; i < STAGES; ++i) {
-                s.wait_page_ready(s.pid(i)); // acquire page from prev. instruction
-                kittens::tma::expect_bytes(s.semaphores()[FULL + i], BYTES); // once everything loaded
-                load_b(g, s, i, page(i), sf + SF_BYTES * i);
-            }
             wait_for_producers(g, s);
-            #pragma unroll
-            for (int i = 0; i < STAGES; ++i) load_a(g, s, i, page(i), sf + SF_BYTES * i);
-            for (int i = STAGES; i < K_STAGES; ++i) {
+            const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
+            const int layer = s.instruction()[LAYER_WORD]; // B and SFB are this layer's weight
+            const auto &[A, SFA, B, SFB] = operands(g);
+            using tile_t = kittens::st_fp8e4m3<128, CHUNK_COLS / 2>;
+            using wide_t = kittens::st_fp8e4m3<BN, CHUNK_COLS / 2>; // B: 256 rows, one TMA
+            using sf_t = kittens::sv_bf<256>;
+            for (int i = 0; i < K_STEPS; ++i) {
                 const int slot = i % STAGES;
-                kittens::wait(s.semaphores()[EMPTY + slot], (i / STAGES - 1) & 1); // consumers done with stage i - 3
-                kittens::tma::expect_bytes(s.semaphores()[FULL + slot], BYTES); // once everything loaded
+                const int page_id = s.pid(slot);
+                if (i < STAGES) s.wait_page_ready(page_id); // acquire page from prev. instruction
+                else kittens::wait(s.semaphores()[STAGES + slot], (i / STAGES - 1) & 1); // consumers done with K-step i - 5
 
-                /* load inputs to gemm */
-                load_b(g, s, i, page(i), sf + SF_BYTES * slot);
-                load_a(g, s, i, page(i), sf + SF_BYTES * slot);
-            }
-            if constexpr (RESIDUAL) { // x for the epilogue: half 0 into the staging page, half 1 over the last scales
-                const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
-                const int out_pid = s.pid(OUT_LID);
-                s.wait_page_ready(out_pid);
-                auto &x0 = *reinterpret_cast<half_t *>(s.pages[out_pid].data);
-                kittens::tma::expect(s.semaphores()[X_FULL], x0);
-                megakernel::tma::load_async(x0, g.x, {0, 0, 2 * row_tile, col_tile}, s.semaphores()[X_FULL]);
-                constexpr int last = K_STAGES - 1;
-                kittens::wait(s.semaphores()[EMPTY + last % STAGES], (last / STAGES) & 1); // consumers done with the scales
-                auto &x1 = *reinterpret_cast<half_t *>(sf);
-                kittens::tma::expect(s.semaphores()[X_FULL + 1], x1);
-                megakernel::tma::load_async(x1, g.x, {0, 0, 2 * row_tile + 1, col_tile}, s.semaphores()[X_FULL + 1]);
+                uint8_t *page = reinterpret_cast<uint8_t *>(s.pages[page_id].data);
+                auto &a = *reinterpret_cast<tile_t *>(page + A_OFF);
+                auto &b = *reinterpret_cast<wide_t *>(page + B_OFF);
+                auto &sfa = *reinterpret_cast<sf_t *>(page + SFA_OFF);
+                auto &sfb0 = *reinterpret_cast<sf_t *>(page + SFB_OFF), &sfb1 = *reinterpret_cast<sf_t *>(page + SFB_OFF + 512);
+                kittens::tma::expect(s.semaphores()[slot], a, b, sfa, sfb0, sfb1);
+                megakernel::tma::load_async(a, A, {0, 0, row_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(b, B, {0, layer, col_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfa, SFA, {0, 0, row_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb0, SFB, {0, layer, 2 * col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb1, SFB, {0, layer, (2 * col_tile + 1) * K_STEPS + i, 0}, s.semaphores()[slot]);
             }
         }
     };
 
-    __device__ static inline void ldsm4(uint32_t (&r)[4], uint32_t addr) {
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
-    }
-
-    // 32x64 per each of the 8 consumer warps
     struct consumer {
+        // a pair of B fragments, n-blocks (q, q + 4) (half 0) or (q + 8, q + 12) (half 1), and their scales
+        struct bpair { uint32_t b[4], sf[2]; };
+        struct lane_offsets { uint32_t a, b, sfa, sfb; }; // this lane's fragment addresses relative to a page
+
+        static __device__ inline void load_b(bpair &f, uint32_t page, const lane_offsets &o, int q, int half) {
+            ldsm_x4(f.b, page + o.b + 2048 * half + 256 * q); // 8 rows = 256 bytes, same swizzle; n + 8 = 64 rows on
+            lds_b64(f.sf[0], f.sf[1], page + o.sfb + 128 * q + 8 * half);
+        }
+        static __device__ inline void load_a(uint32_t (&a)[4], uint32_t &sfa, uint32_t page, const lane_offsets &o, int m) {
+            ldsm_x4(a, page + o.a + 512 * m); // 16 rows = 512 bytes, same swizzle
+            sfa = lds_b32(page + o.sfa + 256 * m); // 16 rows = 256 bytes of scales
+        }
+        static __device__ inline void mma(float (&d)[4], const uint32_t (&a)[4], uint32_t sfa, const bpair &f, int j) {
+            fp4_mma::fma(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], f.b[2 * j], f.b[2 * j + 1],
+                         d[0], d[1], d[2], d[3], sfa, f.sf[j]);
+        }
+
+        // one K-step on `page`, its 32 MMAs in 8 groups of 4 (one B pair x 2 A blocks). Every B pair is reloaded in place
+        // right after its group, so each load has a group of MMAs to land; the next K-step's first pairs and A are loaded
+        // during the last two groups. The page is handed back after the last MMA: every read of it feeds an issued MMA
+        template <bool LAST_STAGES> // one of the last 5 K-steps: its page goes to the next instruction
+        static __device__ inline void kstep(megakernel::state<config> &s, float (&acc)[2][16][4], uint32_t (&a)[2][4],
+                                            uint32_t (&sfa)[2], bpair &x, bpair &y, int i, uint32_t pages, uint32_t &page,
+                                            const lane_offsets &o) {
+            const bool next = i + 1 < K_STEPS;
+            uint32_t npage = page;
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                #pragma unroll
+                for (int j = 0; j < 2; j++) mma(acc[0][q + 4 * j], a[0], sfa[0], x, j), mma(acc[1][q + 4 * j], a[1], sfa[1], x, j);
+                if (q < 3) load_b(x, page, o, q + 1, 0);
+                else if (next) {
+                    const int ns = (i + 1) % STAGES;
+                    kittens::wait(s.semaphores()[ns], ((i + 1) / STAGES) & 1); // K-step i + 1 landed
+                    npage = pages + s.pid(ns) * config::PAGE_SIZE;
+                    load_b(x, npage, o, 0, 0);
+                }
+                if (q < 3) {
+                    #pragma unroll
+                    for (int j = 0; j < 2; j++) mma(acc[0][q + 8 + 4 * j], a[0], sfa[0], y, j), mma(acc[1][q + 8 + 4 * j], a[1], sfa[1], y, j);
+                    load_b(y, page, o, q + 1, 1);
+                } else {
+                    mma(acc[0][q + 8], a[0], sfa[0], y, 0), mma(acc[0][q + 12], a[0], sfa[0], y, 1);
+                    if (next) load_a(a[0], sfa[0], npage, o, 0);
+                    mma(acc[1][q + 8], a[1], sfa[1], y, 0), mma(acc[1][q + 12], a[1], sfa[1], y, 1);
+                    if (next) load_a(a[1], sfa[1], npage, o, 1), load_b(y, npage, o, 0, 1);
+                }
+            }
+            if constexpr (LAST_STAGES) s.warp_finish_page((page - pages) / config::PAGE_SIZE, 1);
+            else arrive_all(s.semaphores()[STAGES + i % STAGES]); // the loader refills the page with K-step i + 5
+            page = npage;
+        }
+
         template <typename globals>
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int w = kittens::warpid(), lane = kittens::laneid();
-            const int gid = lane / 4, tid = lane % 4;
-            const int wm = 32 * (w % 4), wn = 64 * (w / 4); // this warp's first A row and first B row
-            // ldmatrix lane addresses: matrix j = lane / 8 of an A m-tile is (rows + 8 (j & 1), bytes + 16 (j >> 1)),
-            // of a B n-pair (n + (j >> 1), bytes + 16 (j & 1))
-            const int j = lane / 8, r8 = lane % 8;
-            const int sf_pid = s.pid(SF_LID);
-            const uint32_t sf_base = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[sf_pid].data));
-            const int ra = wm + gid + 8 * (lane % 2); // SFA row of m-tile 0; m-tile 1 is 16 rows down
-            const uint32_t sfa_off = (ra % 32) * 16 + (ra / 32) * 4;
-            const uint32_t sfb_off = 1024 + gid * 16 + (wn / 32) * 4; // n-tile n (< 4) at + 128 n, n + 4 at + 4
-            uint32_t a[2][2][4], b[2][8][2], sfa[2][2], sfb[2][8];
-            // accumulators for the 32x64 piece: acc[m][n] is a 16x8 block
-            // [0], [1]: row gid, cols 2*tid, +1; [2], [3]: row gid + 8, same cols
-            float acc[2][8][4] = {};
-            for (int i = 0; i < K_STAGES; i++) {
-                const int slot = i % STAGES;
-                const int page_id = s.pid(slot);
-                kittens::wait(s.semaphores()[FULL + slot], (i / STAGES) & 1); // stage i landed
-                const uint32_t at_base = static_cast<uint32_t>(__cvta_generic_to_shared(s.pages[page_id].data));
-                const uint32_t bt_base = at_base + 8192;
-                const uint32_t sf = sf_base + SF_BYTES * slot;
-                #pragma unroll
-                for (int kh = 0; kh < 2; kh++) {
-                    #pragma unroll
-                    for (int m = 0; m < 2; m++)
-                        ldsm4(a[kh][m], stage_t::idx(at_base, make_int2(wm + 16 * m + r8 + 8 * (j & 1), 32 * kh + 16 * (j >> 1))));
-                    #pragma unroll
-                    for (int n = 0; n < 8; n += 2) {
-                        uint32_t r[4];
-                        ldsm4(r, stage_t::idx(bt_base, make_int2(wn + 8 * (n + (j >> 1)) + r8, 32 * kh + 16 * (j & 1))));
-                        b[kh][n][0] = r[0], b[kh][n][1] = r[1], b[kh][n + 1][0] = r[2], b[kh][n + 1][1] = r[3];
-                    }
-                    // scales - one uint32 per mma (byte j scales k = 16j..16j+15)
-                    // 128x4 swizzle with 4 bytes together at  (r%32)*16 + (r/32)*4
-                    // CuTe SFALayout (mma_traits_sm120.hpp:158): lane holds A row gid + 8 * (lane % 2); SFBLayout: B row gid
-                    #pragma unroll
-                    for (int m = 0; m < 2; m++)
-                        asm volatile("ld.shared.b32 %0, [%1];\n" : "=r"(sfa[kh][m]) : "r"(sf + 512 * kh + sfa_off + 256 * m));
-                    #pragma unroll
-                    for (int n = 0; n < 4; n++)
-                        asm volatile("ld.shared.v2.b32 {%0, %1}, [%2];\n" : "=r"(sfb[kh][n]), "=r"(sfb[kh][n + 4])
-                                     : "r"(sf + 512 * kh + sfb_off + 128 * n));
-                }
+            const int gid = lane / 4;
+            const int wm = 32 * (w % 4), wn = 128 * (w / 4); // this warp's first A row and first B row
 
-                /* sync to indicate data has been read from all threads */
-                fence_reads_before_tma();
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[EMPTY + slot]); // stage can be refilled
-                if (i >= K_STAGES - STAGES) s.warp_finish_page(page_id, 1); // last uses: the next instruction may load here
-                if (!RESIDUAL && i == K_STAGES - 1) s.warp_finish_page(sf_pid, 1); // RESIDUAL: the storer frees it
+            // ldmatrix.x4 lane L reads 16 bytes of A row (L & 7) + 8 * ((L >> 3) & 1), bytes 16 * (L >> 4)
+            // (a0..a3 = rows +0/+8 x bytes 0/16), and of B row 8 * (n + 4 * (L >> 4)) + (L & 7), bytes 16 * ((L >> 3) & 1)
+            // (b[n][0..1], b[n + 4][0..1]). Scales: one uint32 per mma (byte j scales k = 16j..16j+15), 128x4 swizzle:
+            // row r at (r % 32) * 16 + (r / 32) * 4. CuTe SFALayout (mma_traits_sm120.hpp:158): lane holds A row
+            // gid + 8 * (lane % 2); SFBLayout: B row gid. B rows wn + 8n + gid are in the warp's 512-byte block w / 4,
+            // and n, n + 4 are adjacent words
+            const lane_offsets o = {
+                A_OFF + swz32((wm + (lane & 7) + 8 * ((lane >> 3) & 1)) * 32 + 16 * (lane >> 4)),
+                B_OFF + swz32((wn + 32 * (lane >> 4) + (lane & 7)) * 32 + 16 * ((lane >> 3) & 1)),
+                uint32_t(SFA_OFF + (gid + 8 * (lane % 2)) * 16 + (wm / 32) * 4),
+                uint32_t(SFB_OFF + 512 * (w / 4) + gid * 16)};
+            const uint32_t pages = static_cast<uint32_t>(__cvta_generic_to_shared(&s.pages[0].data[0]));
 
-                // acc += a * b^T with block scales
-                // m 
-                #pragma unroll
-                for (int kh = 0; kh < 2; kh++)
-                    #pragma unroll
-                    for (int m = 0; m < 2; m++)
-                        #pragma unroll
-                        for (int n = 0; n < 8; n++) {
-                            float *d = acc[m][n];
-                            /* fused multiply add cute instruction */
-                            /* 1-4 output, 5-8 A, 9-10 B, 11-14 accumulator, 15 A scales, 16 B scales*/
-                            fp4_mma::fma(d[0], d[1], d[2], d[3], a[kh][m][0], a[kh][m][1], a[kh][m][2], a[kh][m][3],
-                                         b[kh][n][0], b[kh][n][1], d[0], d[1], d[2], d[3], sfa[kh][m], sfb[kh][n]);
-                        }
-            }
+            float acc[2][16][4] = {};
+            uint32_t a[2][4], sfa[2];
+            bpair x, y;
+            kittens::wait(s.semaphores()[0], 0); // K-step 0 landed
+            uint32_t page = pages + s.pid(0) * config::PAGE_SIZE;
+            load_a(a[0], sfa[0], page, o, 0), load_a(a[1], sfa[1], page, o, 1);
+            load_b(x, page, o, 0, 0), load_b(y, page, o, 0, 1);
+            int i = 0;
+            #pragma unroll 1
+            for (; i < K_STEPS - STAGES; i++) kstep<false>(s, acc, a, sfa, x, y, i, pages, page, o);
+            #pragma unroll 1
+            for (; i < K_STEPS; i++) kstep<true>(s, acc, a, sfa, x, y, i, pages, page, o);
 
-            // epilogue: scale by alpha, bf16, stage the 128x128 tile as two 64-row halves in the output page
+            // epilogue, straight from the accumulators to global memory; the pages already went to the next instruction
             const float alpha = __int_as_float(s.instruction()[3]);
-            // x + gate[index[row]] * C (FastVideo _gated_residual); C rounded to bf16 like mm_fp4's output
-            if constexpr (RESIDUAL) { // in place over the prefetched x halves
-                const int row0 = 128 * s.instruction()[1], col0 = 128 * s.instruction()[2] + wn + 2 * tid;
-                const kittens::bf16 *gates = g.adaln_table.raw_ptr + (long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() * g.adaln_table.cols() +
-                                             s.instruction()[4] + col0; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
-                for (int half = 0; half < 2; half++) {
-                    auto &xs = *reinterpret_cast<half_t *>(half == 0 ? s.pages[s.pid(OUT_LID)].data : s.pages[sf_pid].data);
-                    kittens::wait(s.semaphores()[X_FULL + half], 0);
-                    if (wm / 64 == half) {
-                        #pragma unroll
-                        for (int m = 0; m < 2; m++)
-                            #pragma unroll
-                            for (int h = 0; h < 2; h++) {
-                                const int r = wm % 64 + 16 * m + gid + 8 * h, row = row0 + 64 * half + r;
-                                if (row >= g.x.rows()) continue; // pad rows past S, never stored
-                                const kittens::bf16 *gate = gates + (long long)g.adaln_index.raw_ptr[row] * g.adaln_table.cols();
-                                #pragma unroll
-                                for (int n = 0; n < 8; n++) {
-                                    const int c = wn + 8 * n + 2 * tid;
-                                    auto *xp = reinterpret_cast<kittens::bf16_2 *>(xs.idx(xs.data, make_int2(r, c)));
-                                    const float2 cv = __bfloat1622float2(__float22bfloat162_rn(make_float2(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1])));
-                                    const float2 gv = __bfloat1622float2(*reinterpret_cast<const kittens::bf16_2 *>(gate + 8 * n));
-                                    const float2 xv = __bfloat1622float2(*xp);
-                                    *xp = __float22bfloat162_rn(make_float2(xv.x + gv.x * cv.x, xv.y + gv.y * cv.y));
-                                }
-                            }
-                    }
-                    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); // writes visible to the TMA store
-                    __syncwarp();
-                    kittens::warp::arrive(s.semaphores()[half == 0 ? OUT_FULL : OUT_FULL1]);
-                }
-                return;
-            }
-            s.wait_page_ready(s.pid(OUT_LID));
-            auto &out = *reinterpret_cast<kittens::st_bf<64, 128> *>(s.pages[s.pid(OUT_LID)].data);
-            kittens::rt_fl<16, 64> act; // FC1: SwiGLU of tile rows 16w..16w+15, kept until both halves are done
-            for (int half = 0; half < 2; half++) {
-                if (half == 1) kittens::wait(s.semaphores()[OUT_EMPTY], 0); // storer done with half 0
-                if (wm / 64 == half) { // warps 0, 1, 4, 5 own rows 0-63; 2, 3, 6, 7 own rows 64-127
-                    #pragma unroll
-                    for (int m = 0; m < 2; m++)
-                        #pragma unroll
-                        for (int n = 0; n < 8; n++)
-                            #pragma unroll
-                            for (int h = 0; h < 2; h++) { // h = 0: row gid, 1: row gid + 8
-                                const int r = wm % 64 + 16 * m + gid + 8 * h, c = wn + 8 * n + 2 * tid;
-                                float2 v = make_float2(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]);
-                                *reinterpret_cast<kittens::bf16_2 *>(out.idx(out.data, make_int2(r, c))) = __float22bfloat162_rn(v);
-                            }
-                }
-                if constexpr (OPCODE == OPCODE_GEMM_QKV) {
-                    qk_norm_rope(g, s, out, half);
-                    if (s.instruction()[4] & FUSE_POOL_QUANT) pool_quant(g, s, out, half);
-                }
-                if constexpr (OPCODE == OPCODE_GEMM_FC1) {
-                    kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // half staged
-                    if (w / 4 == half) swiglu(out, act); // warps 0-3 take half 0, 4-7 half 1
-                    if (half == 1) { // the page now holds the packed chunk + scales instead of bf16
-                        kittens::group<config::NUM_CONSUMER_WARPS>::sync(1); // every warp done reading the bf16
-                        uint8_t *page = reinterpret_cast<uint8_t *>(&out);
-                        fp4_quant(act, __int_as_float(s.instruction()[4]),
-                                  *reinterpret_cast<kittens::st_fp8e4m3<128, CHUNK_COLS / 2> *>(page), page + 4096);
-                    }
-                }
-                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); // writes visible to the TMA store
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[OUT_FULL]); // all 8 warps arrive each half
-            }
-        }
-    };
-
-    struct storer {
-        template <typename globals>
-        static __device__ void run(const globals &g, megakernel::state<config> &s) {
-            const int out_pid = s.pid(OUT_LID);
-            s.wait_page_ready(out_pid);
-            auto &out = *reinterpret_cast<kittens::st_bf<64, 128> *>(s.pages[out_pid].data);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
-            for (int half = 0; half < 2; half++) {
-                if (RESIDUAL && half == 1) kittens::wait(s.semaphores()[OUT_FULL1], 0);
-                else kittens::wait(s.semaphores()[OUT_FULL], half); // all 8 warps staged this half
-                if (kittens::laneid() == 0) {
-                    if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col_tile = section * 56 + head
-                        const int section = col_tile / H3_NUM_ATTENTION_HEADS, head = col_tile % H3_NUM_ATTENTION_HEADS;
-                        auto &dst = section == 0 ? g.q : section == 1 ? g.k : section == 2 ? g.v : g.gate;
-                        if (section == 3 || !(s.instruction()[4] & SKIP_QKV_STORE))
-                            kittens::tma::store_async(dst, out, {0, 0, 2 * row_tile + half, head});
-                    } else if constexpr (RESIDUAL) { // residual updated in place, half 1 from the scales page
-                        auto &src = half == 0 ? out : *reinterpret_cast<half_t *>(s.pages[s.pid(SF_LID)].data);
-                        kittens::tma::store_async(g.x, src, {0, 0, 2 * row_tile + half, col_tile});
-                    } else if constexpr (OPCODE == OPCODE_GEMM_FC1) { // one 64-col chunk of the fc_out input, after half 1
-                        if (half == 1) {
-                            uint8_t *page = reinterpret_cast<uint8_t *>(&out);
-                            auto &pk = *reinterpret_cast<kittens::st_fp8e4m3<128, CHUNK_COLS / 2> *>(page);
-                            auto &sf = *reinterpret_cast<kittens::sv_bf<256> *>(page + 4096);
-                            kittens::tma::store_async(g.ffn_packed, pk, {0, 0, row_tile, col_tile});
-                            kittens::tma::store_async(g.ffn_scales, sf, {0, 0, row_tile * (H3_FFN_DIM / CHUNK_COLS) + col_tile, 0});
-                        }
-                    } else {
-                        kittens::tma::store_async(g.gemm_out, out, {0, 0, 2 * row_tile + half, col_tile}); // 64-row tiles of gemm_out
-                    }
-                    kittens::tma::store_async_read_wait(); // TMA done reading the page
+            #pragma unroll
+            for (int m = 0; m < 2; m++)
+                #pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int row = 128 * row_tile + wm + 16 * m + gid + 8 * h;
+                    float2 y[16];
+                    #pragma unroll
+                    for (int n = 0; n < 16; n++) y[n] = round_bf16(make_float2(alpha * acc[m][n][2 * h], alpha * acc[m][n][2 * h + 1]));
+                    store_row(g, s, y, row, col_tile);
                 }
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[OUT_EMPTY]); // empty sempahore
+            // the consumers' bar.sync orders every thread's plain global stores before thread 0's red.release.gpu
+            // (cumulative release, as cutlass's Barrier::arrive_inc), so no per-thread fence
+            consumers_signal_done(g, s);
+        }
+
+        // the epilogue of one row slot: y = bf16-rounded alpha * C of 128 columns (warp's), col = 8n + 2 tid
+        template <typename globals>
+        static __device__ void store_row(const globals &g, megakernel::state<config> &s, float2 (&y)[16], int row, int col_tile) {
+            const int w = kittens::warpid(), lane = kittens::laneid(), tid = lane % 4;
+            const int col0 = BN * col_tile + 128 * (w / 4); // first column of C this warp holds
+            if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col0 / 128 = section * 56 + head
+                const int section = col0 / H3_ATTN_DIM, head = (col0 % H3_ATTN_DIM) / H3_HEAD_DIM;
+                // every lane runs the norm (it shuffles within quads); rope tables cover whole 128-row tiles
+                if (section < 2) qk_norm_rope(g, y, row, (section == 0 ? g.q_norm_weight : g.k_norm_weight).raw_ptr +
+                                                         s.instruction()[LAYER_WORD] * H3_HEAD_DIM); // this layer's weight
+                int dst_row = row;
+                if (s.instruction()[4]) { // compact rows: scatter into tile order, never touching pad rows (they stay zero)
+                    if (row >= g.row_map.cols()) return;
+                    dst_row = g.row_map.raw_ptr[row];
+                } else if (row >= g.q.rows()) return;
+                auto &dst = section == 0 ? g.q : section == 1 ? g.k : section == 2 ? g.v : g.gate;
+                kittens::bf16 *out = dst.raw_ptr + (long long)dst_row * H3_ATTN_DIM + head * H3_HEAD_DIM + 2 * tid;
+                #pragma unroll
+                for (int n = 0; n < 16; n++) *reinterpret_cast<kittens::bf16_2 *>(out + 8 * n) = __float22bfloat162_rn(y[n]);
+            } else if constexpr (RESIDUAL) { // x + gate[index[row]] * C in place (FastVideo _gated_residual)
+                if (row >= g.x.rows()) return; // pad rows past S
+                const int t = g.adaln_index.raw_ptr[row];
+                const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
+                const kittens::bf16 *gate = g.adaln_table.raw_ptr + ((long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() + t) *
+                                            g.adaln_table.cols() + gate_off + col0 + 2 * tid; // this layer's table
+                kittens::bf16 *x = g.x.raw_ptr + (long long)row * HIDDEN_DIM + col0 + 2 * tid;
+                #pragma unroll
+                for (int c = 0; c < 2; c++) { // 8 column pairs at a time: their loads in flight together, registers bounded
+                    float2 gv[8], xv[8];
+                    #pragma unroll
+                    for (int n = 0; n < 8; n++) gv[n] = bf16x2_at(gate + 64 * c + 8 * n), xv[n] = bf16x2_at(x + 64 * c + 8 * n);
+                    #pragma unroll
+                    for (int n = 0; n < 8; n++) {
+                        const float2 v = y[8 * c + n];
+                        *reinterpret_cast<kittens::bf16_2 *>(x + 64 * c + 8 * n) =
+                            __float22bfloat162_rn(make_float2(xv[n].x + gv[n].x * v.x, xv[n].y + gv[n].y * v.y));
+                    }
+                }
+            } else if constexpr (OPCODE == OPCODE_GEMM_FC1) { // [64 value | 64 gate] -> NVFP4 chunk col0 / 128 of ffn
+                // SwiGLU as minimax_h3_swiglu (FastVideo minimax_h3_fusions/swiglu.py): value * (gate * sigmoid(gate)) in fp32
+                // from the bf16 fc_in output, bf16 once; sigmoid with an approximate reciprocal, as Triton divides
+                float2 act[8];
+                #pragma unroll
+                for (int n = 0; n < 8; n++) {
+                    const float2 v = y[n], gt = y[n + 8];
+                    const float sx = __fdividef(1.f, 1.f + __expf(-gt.x)), sy = __fdividef(1.f, 1.f + __expf(-gt.y));
+                    act[n] = round_bf16(make_float2(v.x * (gt.x * sx), v.y * (gt.y * sy)));
+                }
+                // NVFP4 as NormModQuantOp (FlashInfer cvt_warp_fp16_to_fp4): e4m3 scale = gsf * amax16 / 6, block j = n 2j, 2j+1
+                const float gsf = __int_as_float(s.instruction()[4]);
+                uint32_t bytes[2] = {0, 0}; // fp4 pair of n at byte n % 4 of word n / 4
+                uint32_t sf_word = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    float amax = fmaxf(fmaxf(fabsf(act[2 * j].x), fabsf(act[2 * j].y)), fmaxf(fabsf(act[2 * j + 1].x), fabsf(act[2 * j + 1].y)));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+                    const __nv_fp8_e4m3 s8(gsf * (amax * NormModQuantOp::rcp_approx(6.0f)));
+                    const float out_scale = s8.__x != 0 ? NormModQuantOp::rcp_approx(float(s8) * NormModQuantOp::rcp_approx(gsf)) : 0.f;
+                    sf_word |= uint32_t(s8.__x) << (8 * j);
+                    #pragma unroll
+                    for (int k = 0; k < 2; k++) {
+                        const int n = 2 * j + k;
+                        const uint8_t q = __nv_cvt_float2_to_fp4x2(make_float2(act[n].x * out_scale, act[n].y * out_scale),
+                                                                    __NV_E2M1, cudaRoundNearest);
+                        bytes[n / 4] |= uint32_t(q) << (8 * (n % 4));
+                    }
+                }
+                // lane tid has byte 4n + tid of the row's 32; swap within the quad so lane tid holds bytes 8 tid .. 8 tid + 7
+                uint32_t lo = 0, hi = 0;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const int p = tid ^ k; // partner: send it my bytes of n = 2p, 2p + 1, get its bytes of n = 2 tid, 2 tid + 1
+                    const uint32_t mine = ((p >> 1 ? bytes[1] : bytes[0]) >> (16 * (p & 1))) & 0xffff; // no dynamic index
+                    const uint32_t got = k ? __shfl_xor_sync(0xffffffff, mine, k) : mine;
+                    lo |= (got & 0xff) << (8 * p), hi |= (got >> 8) << (8 * p);
+                }
+                const int chunk = col0 / 128;
+                if (row < g.ffn_packed.rows()) {
+                    uint8_t *pk = reinterpret_cast<uint8_t *>(g.ffn_packed.raw_ptr) + (long long)row * (H3_FFN_DIM / 2) + chunk * 32 + 8 * tid;
+                    asm volatile("st.global.v2.b32 [%0], {%1, %2};" :: "l"(pk), "r"(lo), "r"(hi) : "memory");
+                }
+                if (tid == 0) { // scales of the 4 blocks of this row in its 128-row tile's 512 bytes
+                    const int r = row % 128;
+                    uint8_t *sf = reinterpret_cast<uint8_t *>(g.ffn_scales.raw_ptr) +
+                                  ((long long)(row / 128) * (H3_FFN_DIM / CHUNK_COLS) + chunk) * 512 + (r % 32) * 16 + (r / 32) * 4;
+                    *reinterpret_cast<uint32_t *>(sf) = sf_word;
+                }
+            } else { // plain bf16 C
+                if (row >= g.gemm_out.rows()) return;
+                kittens::bf16 *out = g.gemm_out.raw_ptr + (long long)row * g.gemm_out.cols() + col0 + 2 * tid;
+                #pragma unroll
+                for (int n = 0; n < 16; n++) *reinterpret_cast<kittens::bf16_2 *>(out + 8 * n) = __float22bfloat162_rn(y[n]);
             }
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async_wait(); // stores landed in global, wait to finish this op
-                signal_done(g, s);
-            }
-            s.warp_finish_page(out_pid, config::NUM_CONSUMER_WARPS); // release output page to the next instruction
-            if constexpr (RESIDUAL) s.warp_finish_page(s.pid(SF_LID), config::NUM_CONSUMER_WARPS);
         }
     };
 };

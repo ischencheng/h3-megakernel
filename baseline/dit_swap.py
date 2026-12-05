@@ -14,7 +14,7 @@ from fastvideo.models.dits import minimax_h3
 sys.path.insert(0, "/root/h3mk/megakernel/src" if Path("/root/h3mk").exists()
                 else str(Path(__file__).resolve().parents[1] / "megakernel" / "src"))
 from build import build
-from dit_block import TILE, DitBlockModel, Nvfp4Linear, build_layers
+from dit_block import TILE, DitBlockModel, Nvfp4Linear, build_layers, first_layers
 
 ARMS = ("fastvideo", "megakernel")
 _MODEL = minimax_h3.MiniMaxH3Transformer3DModel.forward
@@ -115,17 +115,26 @@ class DitSwap:
         return out
 
     def launch(self, meta, x, temb, adaln_indices, rotary_emb, layers=None, timings=None):
-        for name, t in self.inputs(meta, x, temb, adaln_indices, rotary_emb).items():
-            setattr(self.g, name, t)
-        if layers is not None:  # the first layers only: every layer's instructions are the same length per SM
+        inputs = self.inputs(meta, x, temb, adaln_indices, rotary_emb)
+        pads = {"x": 0, "adaln_index": inputs["adaln_table"].shape[1] - 1, "rope_cos": 0, "rope_sin": 0}
+        for name, t in inputs.items():  # the blocks keep x, its table rows and rope on compact rows (no pad rows)
+            setattr(self.g, name, self.compact(t, pads[name]) if name in pads else t)
+        if layers is not None:  # the first layers only: each SM's queue cut after them
             full = self.g.instructions, self.g.timings
-            n = full[0].shape[1] // len(self.blocks) * layers
-            self.g.instructions = full[0][:, :n].contiguous()
-            self.g.timings = full[1][:, :n].contiguous() if timings is None else timings
+            self.g.instructions = first_layers(self.g, layers)
+            self.g.timings = full[1] if timings is None else timings
         self.mk.h3(*self.g.args(), stream=torch.cuda.current_stream())
         if layers is not None:
             self.g.instructions, self.g.timings = full
-        return self.g.x.index_select(0, meta.untile_combined_index)[None].to(x.dtype)  # back to packed order, without the pads
+        packed = self.g.tile_rows.long()[meta.untile_combined_index]  # compact row of each packed row
+        return self.g.x.index_select(0, packed)[None].to(x.dtype)
+
+    def compact(self, t, pad):
+        """tile-order rows -> the compact rows the blocks run on, padded to whole 128-row tiles"""
+        row_map = self.g.row_map.long()
+        out = t.new_full((self.g.x.shape[0], *t.shape[1:]), pad)
+        out[:row_map.numel()] = t[row_map]
+        return out
 
     # block 0 both ways on this step's input, for the bubbles figure (megakernel/src/tests/plot_bubbles.py):
     # FastVideo's kernels inside cudaProfilerStart / Stop for nsys or ncu, and the megakernel's per-SM timings
@@ -138,7 +147,8 @@ class DitSwap:
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
 
-        sms, per_layer = self.g.instructions.shape[0], self.g.instructions.shape[1] // len(self.blocks)
+        first = first_layers(self.g, 1)
+        sms, per_layer = first.shape[:2]
         timings = torch.zeros(sms, per_layer, self.g.timings.shape[-1], dtype=torch.int32, device=x.device)
         ms = {}
         for name, run in (("fastvideo", fastvideo),
@@ -152,7 +162,7 @@ class DitSwap:
                 torch.cuda.synchronize()
                 ms[name] = start.elapsed_time(end)
         # cycles since each SM's start (megakernel/include/util.cuh): consumer warp w 11 + 2w / 12 + 2w, inputs ready 45
-        t, ins = timings.cpu(), self.g.instructions[:, :per_layer].cpu()
+        t, ins = timings.cpu(), first.cpu()
         out = Path(os.environ.get("OUT_DIR", "out")) / "megakernel_block0.pt"
         torch.save({"opcode": ins[..., 0], "word5": ins[..., 5], "start": t[..., 11:27:2].amin(-1),
                     "end": t[..., 12:28:2].amax(-1), "ready": t[..., 45], "megakernel_ms": ms["megakernel"],

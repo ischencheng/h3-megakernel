@@ -1,6 +1,7 @@
 """Test for one whole DiT block in one launch (dit_block.py), random weights
 Runs the block up to each stage (stop_after_op) and compares the stage's output with FastVideo's op on the inputs that
-our stage read. An op that did not wait for its producers read zeros or partial data, so it fails its own stage
+our stage read. An op that did not wait for its producers read zeros or partial data, so it fails its own stage.
+Our linears run on compact rows (pad rows left out), so their checks use FastVideo's ops on the same compact rows
 """
 
 import sys
@@ -16,14 +17,12 @@ from fastvideo.models.dits.minimax_h3_fusions.swiglu import minimax_h3_swiglu
 from flashinfer import fp4_quantize, mm_fp4
 
 from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep it before the imports below
-from dit_block import D, H, HEADS, DitBlock, build_layers, random_model
-from instructions import GemmQkv
+from dit_block import D, H, HEADS, DitBlock, build_layers, compact_rows, random_model, to_compact
 from scheduler import assign_to_sms, tensorize_instructions
 
 EPS = 1e-5
-# the QKV epilogue pools and quantizes, so "qkv" also checks the pool and quant outputs
-STAGES = ["norm1", "qkv", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]
-OPCODES = dict(zip(STAGES, [3, 9, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
+STAGES = ["norm1", "qkv", "quant", "select", "sparse", "gate", "out", "norm2", "fc1", "fc2"]  # quant also pools
+OPCODES = dict(zip(STAGES, [3, 9, 6, 7, 8, 13, 10, 3, 11, 12]))  # h3.cuh; norm1 and norm2 differ in word 5
 
 
 class FastVideoOps:
@@ -103,26 +102,34 @@ def rel_l2(a, b):
     return ((a - b).norm() / b.norm()).item()
 
 
-def check(stage, g, fv, x_mid):
-    """{name: (value, ok)} for the outputs of `stage`. g = our buffers after it, x_mid = x between attention and MLP"""
-    m = fv.m
+def compact_model(model):
+    """the model with x, adaln_index and rope on compact rows, for FastVideo's ops on the rows our linears use"""
+    row_map, _ = compact_rows(model.tile_sizes, model.x.shape[0])
+    pad = model.adaln_table.shape[0] - 1
+    return replace(model, x=to_compact(model.x, row_map), adaln_index=to_compact(model.adaln_index, row_map, pad),
+                   rope_cos=to_compact(model.rope_cos, row_map), rope_sin=to_compact(model.rope_sin, row_map)), row_map
+
+
+def check(stage, g, fv, x_mid, fvc, row_map):
+    """{name: (value, ok)} for the outputs of `stage`. g = our buffers after it, x_mid = x between attention and MLP
+    fv = FastVideo's ops on tile-order rows, fvc = on compact rows (row_map = tile-order row of each compact row)"""
+    m = fvc.m
+    S = row_map.numel()
+    scatter = lambda t: torch.zeros(fv.rows, *t.shape[1:], dtype=t.dtype, device=t.device).index_copy_(0, row_map.long(), t[:S])
     same = lambda a, b, least=0.999: (match(a, b), match(a, b) >= least)
     near = lambda a, b, most: (rel_l2(a, b), rel_l2(a, b) <= most)
     if stage in ("norm1", "norm2"):
         which = int(stage == "norm2")
-        packed, scales = fv.quantize(fv.norm(g.x, which), "fc_in" if which else "to_q")
+        packed, scales = fvc.quantize(fvc.norm(g.x, which), "fc_in" if which else "to_q")
         return {"packed": same(g.packed, packed), "scales": same(g.scales, scales)}
-    if stage == "qkv":
-        out = {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), fv.qkv(g.packed, g.scales))}
-        out.update(check("pool", g, fv, x_mid))
-        out.update(check("quant", g, fv, x_mid))
-        return out
-    if stage == "pool":
-        return {n: near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}
-    if stage == "quant":
+    if stage == "qkv":  # compact rows scattered into tile order, pad rows zero
+        refs = [scatter(t[0].reshape(fvc.rows, HEADS * D)) for t in fvc.qkv(g.packed, g.scales)]
+        return {n: near(getattr(g, n), ref, 1e-2) for n, ref in zip(("q", "k", "v", "gate"), refs)}
+    if stage == "quant":  # the fp4 q / k / v and the tile means
         refs = fv.quant(g.q, g.k, g.v)
-        return {f"{n}_{part}": same(getattr(g, f"{n}_{part}"), t, 1.0)
-                for n, ref in zip("qkv", refs) for part, t in zip(("fp4", "sf"), ref)}
+        return {**{f"{n}_{part}": same(getattr(g, f"{n}_{part}"), t, 1.0)
+                   for n, ref in zip("qkv", refs) for part, t in zip(("fp4", "sf"), ref)},
+                **{f"{n}_pooled": near(getattr(g, f"{n}_pooled"), fv.pool(getattr(g, n)), 1e-5) for n in "qkv"}}
     if stage == "select":
         scores, (idx, num, _, quad) = fv.select(g.q_pooled[None], g.k_pooled[None])
         rows = (g.q2k_num == num[0]) & (g.q2k_idx == idx[0]).all(-1) & (g.q2k_quad == quad[0]).all(-1)
@@ -132,16 +139,17 @@ def check(stage, g, fv, x_mid):
         lists = (g.q2k_idx[None], g.q2k_num[None], g.kv_valid, g.q2k_quad[None])
         valid = torch.arange(fv.rows, device="cuda") % 64 < g.kv_valid[fv.row_tile]  # pad rows are never used
         return {"attn_out": near(g.attn_out[:, valid], fv.sparse(fv.quant(g.q, g.k, g.v), lists)[:, valid], 5e-3)}
-    if stage == "gate":
-        packed, scales = fv.quantize(fv.gate(g.attn_out, g.gate, g.vsa_scores, g.v_pooled), "to_out")
+    if stage == "gate":  # tile-order rows gathered to compact
+        o = to_compact(fv.gate(g.attn_out, g.gate, g.vsa_scores, g.v_pooled), row_map)
+        packed, scales = fvc.quantize(o, "to_out")
         return {"o_packed": same(g.o_packed, packed, 0.99), "o_scales": same(g.o_scales, scales, 0.99)}
     if stage == "fc1":
-        packed, scales = fv.quantize(minimax_h3_swiglu(fv.linear("fc_in", g.packed, g.scales)), "fc_out")
+        packed, scales = fvc.quantize(minimax_h3_swiglu(fvc.linear("fc_in", g.packed, g.scales)), "fc_out")
         return {"ffn_packed": same(g.ffn_packed, packed), "ffn_scales": same(g.ffn_scales, scales)}
     # out and fc2: error of the update, not of x, which would hide it
     before, name, packed, scales = ((m.x, "to_out", g.o_packed, g.o_scales) if stage == "out" else
                                     (x_mid, "fc_out", g.ffn_packed, g.ffn_scales))
-    ref = fv.residual(before, fv.linear(name, packed, scales), int(stage == "fc2"))
+    ref = fvc.residual(before, fvc.linear(name, packed, scales), int(stage == "fc2"))
     return {"update": near(g.x.float() - before.float(), ref.float() - before.float(), 1e-2)}
 
 
@@ -181,10 +189,11 @@ def print_timeline(g, launch):
 def run(mk, name, sizes):
     model = random_model(**sizes)
     fv = FastVideoOps(model)
-    print(f"\n{name}: rows={fv.rows}  tiles={fv.tiles}  prefix={model.prefix}", flush=True)
+    cmodel, row_map = compact_model(model)
+    fvc = FastVideoOps(cmodel)
+    print(f"\n{name}: rows={fv.rows}  tokens={row_map.numel()}  compact rows={fvc.rows}  tiles={fv.tiles}  "
+          f"prefix={model.prefix}", flush=True)
     ok, x_mid = True, None
-    fused = DitBlock.FUSED
-    DitBlock.FUSED = GemmQkv.FUSE_POOL_QUANT  # keep the bf16 q, k, v to check them
     for stage in STAGES:
         schedule = g = None  # free the last stage's buffers
         schedule = DitBlock.build(model, stop_after_op=stage)  # fresh zero buffers, so stale data cannot hide a missing wait
@@ -196,32 +205,21 @@ def run(mk, name, sizes):
         torch.cuda.synchronize()
         if stage == "out":
             x_mid = g.x.clone()
-        results = check(stage, g, fv, x_mid)
+        results = check(stage, g, fv, x_mid, fvc, row_map)
         passed = all(good for _, good in results.values())
         ok &= passed
         print("  ".join(f"{n}={v:.6g}" for n, (v, _) in results.items()), " PASS" if passed else " FAIL", flush=True)
 
-    # whole block test compared to FastVideo's
-    ref = fv.block()
-    print(f"  end to end: rel_l2 of the block's update = {rel_l2(g.x.float() - model.x.float(), ref.float() - model.x.float()):.2e}")
-
-    DitBlock.FUSED = fused  # time the schedule the model runs
-    x_checked = g.x.clone()
-    schedule = g = None
-    schedule = DitBlock.build(model)
-    g = schedule.globs
-    tensorize_instructions(g, assign_to_sms("rr", schedule=schedule))
-    launch = lambda: mk.h3(*g.args())
-    launch()
-    torch.cuda.synchronize()
-    print(f"  production schedule (no bf16 q, k, v): x equal to the checked run: {torch.equal(g.x, x_checked)}")
-    ok &= torch.equal(g.x, x_checked)
+    # whole block test compared to FastVideo's, on the real tokens
+    ref = fv.block()[row_map.long()].float() - model.x[row_map.long()].float()
+    S = row_map.numel()
+    print(f"  end to end: rel_l2 of the block's update = {rel_l2(g.x[:S].float() - cmodel.x[:S].float(), ref):.2e}")
 
     def ours():
-        g.x.copy_(model.x)  # x is updated in place, so start every launch from the same input
+        g.x.copy_(cmodel.x)  # x is updated in place, so start every launch from the same input
         launch()
     timing = {"case": name, "ours": gpu_ms(ours), "fastvideo": gpu_ms(fv.block)}
-    g.x.copy_(model.x)
+    g.x.copy_(cmodel.x)
     print_timeline(g, launch)
     return ok, timing
 
@@ -229,11 +227,13 @@ def run(mk, name, sizes):
 def run_layers(mk, layers=3):
     """Several blocks in one launch must give exactly what one launch per block gives"""
     models = [random_model(seed=i) for i in range(layers)]
-    x = models[0].x.clone()
+    x0 = x = None  # compact rows, as the blocks keep them
     separate = []
     for m in models:
         schedule = DitBlock.build(replace(models[0], linears=m.linears, norm1=m.norm1, norm2=m.norm2, norm_q=m.norm_q,
                                           norm_k=m.norm_k, adaln_table=m.adaln_table))
+        if x is None:
+            x0, x = schedule.globs.x.clone(), schedule.globs.x
         schedule.globs.x = x  # every block updates the same x
         tensorize_instructions(schedule.globs, assign_to_sms("rr", schedule=schedule))
         separate.append(schedule.globs)
@@ -241,12 +241,12 @@ def run_layers(mk, layers=3):
     print(f"\n{layers} layers in one launch, {g.instructions.shape[1]} instructions per SM", flush=True)
 
     def one_by_one():
-        x.copy_(models[0].x)
+        x.copy_(x0)
         for s in separate:
             mk.h3(*s.args())
 
     def one_launch():
-        g.x.copy_(models[0].x)
+        g.x.copy_(x0)
         mk.h3(*g.args())
     one_by_one()
     one_launch()
@@ -259,11 +259,12 @@ def run_layers(mk, layers=3):
 
 def main():
     cases = {"small": dict(text=100, audio=50, video=(4, 8, 8)),  # 7 tiles: partial tiles and an odd count
+             "832x480": dict(video=(37, 15, 26)),
              "1344x768": {}}
     mk = build()
     if sys.argv[1:2] == ["layers"]:  # "layers" or "layers 5"
         raise SystemExit(0 if run_layers(mk, *map(int, sys.argv[2:])) else 1)
-    results = [run(mk, name, cases[name]) for name in (sys.argv[1:] or cases)]
+    results = [run(mk, name, cases[name]) for name in (sys.argv[1:] or ("small", "1344x768"))]
 
     print("\ntime per block (ms), FastVideo = the same ops one by one on the same padded rows (it runs the MLP without padding)")
     print(f"{'case':>10}  {'ours':>8}  {'fastvideo':>9}  {'speedup':>7}")

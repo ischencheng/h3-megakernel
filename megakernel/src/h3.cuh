@@ -27,6 +27,8 @@ using config = megakernel::default_config;
 #define OPCODE_DEC_ROWQUANT 14 // video decoder: RMSNorm, Hadamard rotation and INT8 quantize of rows
 #define OPCODE_DEC_GEMM 15 // video decoder: INT8 GEMM with its epilogues
 #define OPCODE_DEC_ATTN 16 // video decoder: attention of one tile
+#define OPCODE_DIT_HEAD 17 // DiT output head: norm_out and proj_out of 128 rows, the velocity
+#define OPCODE_DEC_INPUT 18 // video decoder input from the velocity: Euler step, post_quant_conv and proj_in
 
 // constants for h3 architecture
 
@@ -51,6 +53,8 @@ using config = megakernel::default_config;
 #define H3_TEXT_EMBED_DIM 5120
 #define H3_VIDEO_LATENT_CHANNELS 96
 #define H3_AUDIO_LATENT_CHANNELS 32
+#define H3_PATCH_DIM H3_VIDEO_LATENT_CHANNELS // proj_out's width: 24 latent channels x 1 x 2 x 2
+#define H3_LATENT_CHANNELS 24
 
 #define H3_VIDEO_TOKENS 37296
 #define H3_AUDIO_TOKENS 414
@@ -78,11 +82,11 @@ struct globals_t {
     using hidden_col_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HIDDEN_DIM>; // [2 * layers, 5376], row 2 * layer + norm
     using adaln_table_t = kittens::gl<kittens::bf16, 1, -1, -1, -1>; // [layers, unique timesteps, row stride], shift/scale/gate at offsets
     using token_index_t = kittens::gl<int, 1, 1, 1, -1>; // [S], which table row each token uses
-    using packed_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [S, 2688], weights [layers, N, 2688]
-    using scales_t = kittens::gl<kittens::bf16, 1, -1, -1, 256, kittens::sv_bf<256>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv)
+    using packed_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HIDDEN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [S, 2688], weights [layers, N, 2688]; 256-row tiles for GEMM weights
+    using scales_t = kittens::gl<kittens::bf16, 1, -1, -1, 256, kittens::sv_bf<256>, kittens::sv_bf<128>>; // [ceil(S/128) * 84, 512 bytes] swizzled e4m3 scales, bf16 = carrier (TK has no fp8 sv); weights [layers, ...]; halves for ATTN_SPARSE's V
     using gemm_out_t = kittens::gl<kittens::bf16, 1, 1, -1, -1, kittens::st_bf<64, 128>>; // 128x128 tile, 64 row half
-    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [rows, 3584] fp4, K = 7168
-    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<128, CHUNK_COLS>>; // [rows, 7168] fp4, K = 14336
+    using packed_attn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_ATTN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [rows, 3584] fp4, K = 7168
+    using packed_ffn_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_FFN_DIM / 2, kittens::st_fp8e4m3<128, CHUNK_COLS / 2>, kittens::st_fp8e4m3<256, CHUNK_COLS / 2>>; // [rows, 7168] fp4, K = 14336
     using barriers_t = kittens::gl<int, 1, 1, 1, -1>; // [slots] finished-instruction counts
     using head_vec_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_HEAD_DIM>; // [layers, 128] per-head RMSNorm weight
     using rope_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_ROPE_DIM>; // [S, 96] cos or sin per token, rows padded to a multiple of 128
@@ -95,8 +99,10 @@ struct globals_t {
     using counts_t = kittens::gl<int, 1, 1, H3_NUM_ATTENTION_HEADS, -1>; // [56, blocks]
     using scores_t = kittens::gl<float, 1, H3_NUM_ATTENTION_HEADS, -1, -1>; // [56, tiles, tiles]
     using fp4_cols_t = kittens::gl<kittens::fp8e4m3, 1, H3_NUM_ATTENTION_HEADS, H3_HEAD_DIM, -1>; // [56, 128, bytes] for v
-    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups
-    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>>; // [H, 128, L/2] fp4 V transposed
+    using attn_qk_t = kittens::gl<kittens::fp8e4m3, 1, -1, -1, H3_HEAD_DIM / 2, kittens::st_fp8e4m3<128, H3_HEAD_DIM / 2>,
+                                  kittens::st_fp8e4m3<64, H3_HEAD_DIM / 2>>; // [H, L, 64] fp4 Q, or K with rows permuted in 32-key groups; 64-key halves of K
+    using attn_vt_t = kittens::gl<kittens::fp8e4m3, 1, -1, H3_HEAD_DIM, -1, kittens::st_fp8e4m3<H3_HEAD_DIM, 64>,
+                                  kittens::st_fp8e4m3<H3_HEAD_DIM, 32>>; // [H, 128, L/2] fp4 V transposed; 64-key halves
     using attn_valid_t = kittens::gl<int, 1, 1, 1, -1>; // [2 * L/128] valid keys per 64-key half
     using attn_out_t = kittens::gl<kittens::bf16, 1, -1, -1, H3_HEAD_DIM, kittens::st_bf<64, H3_HEAD_DIM>>; // [H, L, 128]
 
@@ -110,6 +116,7 @@ struct globals_t {
     using dec_half_t = kittens::gl<kittens::half, 1, 1, -1, DEC_FFN>; // [rows, 8192]
     using dec_i8_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_HIDDEN, kittens::st_fp8e4m3<128, 64>>; // int8 rows, fp8 = byte carrier
     using dec_i8_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_FFN, kittens::st_fp8e4m3<128, 64>>;
+    using int_table_t = kittens::gl<int, 1, 1, -1, -1>;
 
 
     // usage: g.instructions[{sm_id, i, 0}] and g.timings[{sm_id, i, 0}]
@@ -178,6 +185,24 @@ struct globals_t {
     dec_table_t dec_gate; // [2 x blocks, 2048] scale1 and scale2
     dec_table_t dec_cos, dec_sin; // [rows, 48]
 
+    // the DiT block's linears run on compact rows (VSA pad rows left out), attention on rows in tile order
+    token_index_t row_map;   // [S] tile-order row of each compact row, for GEMM_QKV's scatter
+    token_index_t tile_rows; // [rows] compact row of each tile-order row, -1 for a pad row, for ATTN_GATE
+
+    // the DiT's output head and the video decoder's input, so the decoder runs in the DiT's launch
+    hidden_col_t head_norm;  // [1, 5376] norm_out weight
+    dec_table_t head_table;  // [timesteps, 2 x 5376] fp32: norm_out's shift | 1 + scale per timestep
+    token_index_t head_index; // [S] head_table row of each compact row
+    hidden_col_t head_w;     // [2 x 96, 5376] proj_out's fp32 weight as bf16 high halves, then low halves
+    dec_vec_t head_b;        // [96] proj_out bias, fp32
+    dec_table_t head_v;      // [S, 96] fp32 velocity of each compact row
+    int_table_t din_vidx, din_lidx; // [decoder rows, 24] element of head_v / din_latents each channel reads
+    dec_table_t din_latents; // [video rows, 96] x_t, the latents the last step starts from
+    dec_vec_t din_params;    // [49] the last step's 1 - t (x0 = x + (1 - t) v), then latents_mean, latents_std
+    dec_table_t din_conv;    // [24, 25] post_quant_conv weight | bias
+    dec_table_t din_proj;    // [2048, 25] proj_in weight | bias
+    dec_rows_t din_reg;      // [5, 2048] the register tokens, then the cls token (zeros)
+
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x
     dim3 grid() { return dim3(instructions.depth()); }
@@ -195,25 +220,34 @@ __device__ inline void fence_reads_before_tma() {
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words
 
+#define WAIT2_SLOT_WORD 25 // a second slot to wait on, e.g. the layer before's last readers of a buffer
+#define WAIT2_COUNT_WORD 26 // 0 = no second wait
 #define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
 #define LAYER_WORD 28 // which DiT block's weights and AdaLN table to use
 #define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
 #define WAIT_SLOT_WORD 30
 #define WAIT_COUNT_WORD 31 // 0 = no wait
 
-// called in loader and uses one thread. Needs to spin before producers are done
+// spin until barrier slot `slot` reaches `count`, one thread
 template <typename globals>
-__device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
-    const int count = s.instruction()[WAIT_COUNT_WORD];
-    if (count == 0) return;
-    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
+__device__ inline void spin_on_slot(const globals &g, int slot, int count) {
+    const int *bar = g.barriers.raw_ptr + slot;
     int done;
-    s.record(megakernel::TEVENT_AT_GMEM_WAIT);
     while (true) {
         asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
         if (done >= count) break;
         __nanosleep(64);
     }
+}
+
+// called in loader and uses one thread. Needs to spin before producers are done
+template <typename globals>
+__device__ inline void wait_for_producers(const globals &g, megakernel::state<config> &s) {
+    const int count = s.instruction()[WAIT_COUNT_WORD], count2 = s.instruction()[WAIT2_COUNT_WORD];
+    if (count == 0 && count2 == 0) return;
+    s.record(megakernel::TEVENT_AT_GMEM_WAIT);
+    if (count) spin_on_slot(g, s.instruction()[WAIT_SLOT_WORD], count);
+    if (count2) spin_on_slot(g, s.instruction()[WAIT2_SLOT_WORD], count2);
     s.record(megakernel::TEVENT_DONE_GMEM_WAIT);
     asm volatile("fence.proxy.async.global;\n" ::: "memory"); // producers' writes visible to our TMA loads
 }
@@ -221,20 +255,17 @@ __device__ inline void wait_for_producers(const globals &g, megakernel::state<co
 // for ops whose consumers read global memory themselves: each consumer warp calls it before its first read
 template <typename globals>
 __device__ inline void consumers_wait_for_producers(const globals &g, megakernel::state<config> &s) {
-    const int count = s.instruction()[WAIT_COUNT_WORD];
-    if (count == 0) return;
-    const int *bar = g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD];
-    int done;
+    const int count = s.instruction()[WAIT_COUNT_WORD], count2 = s.instruction()[WAIT2_COUNT_WORD];
+    if (count == 0 && count2 == 0) return;
     if (kittens::laneid() == 0) {
-        while (true) {
-            asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory");
-            if (done >= count) break;
-            __nanosleep(64);
-        }
+        if (count) spin_on_slot(g, s.instruction()[WAIT_SLOT_WORD], count);
+        if (count2) spin_on_slot(g, s.instruction()[WAIT2_SLOT_WORD], count2);
         asm volatile("fence.proxy.async.global;\n" ::: "memory");
     }
     __syncwarp();
-    asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(bar) : "memory"); // every lane acquires
+    int done; // every lane acquires
+    if (count) asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(g.barriers.raw_ptr + s.instruction()[WAIT_SLOT_WORD]) : "memory");
+    if (count2) asm volatile("ld.acquire.gpu.global.b32 %0, [%1];\n" : "=r"(done) : "l"(g.barriers.raw_ptr + s.instruction()[WAIT2_SLOT_WORD]) : "memory");
 }
 
 // call in storer with one thread, increment the count of this instruction's slots
