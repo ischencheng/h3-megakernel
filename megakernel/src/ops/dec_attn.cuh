@@ -140,6 +140,7 @@ struct DecAttnOp : megakernel::NoOp<config> {
                     #pragma unroll
                     for (int d = 0; d < DEC_HEAD_DIM / 16; ++d) mma_base(o.tiles[0][d], p.tiles[0][0], v.tiles[0][d]); // p v
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[1 + RING + slot]); // empty
                 if (c >= n - RING) s.warp_finish_page(pid, 1); // last keys in this page

@@ -111,6 +111,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
                         }
                     }
                 }
+                fence_reads_before_tma();
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[PAGES + slot]); // empty
                 if (i >= n - PAGES) s.warp_finish_page(pid, 1); // last k step in this page

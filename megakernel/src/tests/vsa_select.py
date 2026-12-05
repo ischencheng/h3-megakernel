@@ -98,8 +98,10 @@ def run(mk, api, name, text, audio, sparsity, exempt, write_scores):
         "q2k_num": torch.full((HEADS, blocks), -1, dtype=torch.int32, device="cuda"),
         "q2k_quad": torch.full((HEADS, blocks, blocks), 255, dtype=torch.uint8, device="cuda"),
         "vsa_scores": torch.zeros(HEADS, tiles, tiles, device="cuda"),
+        "vsa_coarse": torch.zeros(HEADS, tiles, HEAD_DIM, device="cuda"),  # softmax(scores) @ v_pooled with SCORES
     }
-    globs = H3Globals(device=q_pooled.device, q_pooled=q_pooled, k_pooled=k_pooled, **out)
+    v_pooled = torch.randn(HEADS, tiles, HEAD_DIM, device="cuda")
+    globs = H3Globals(device=q_pooled.device, q_pooled=q_pooled, k_pooled=k_pooled, v_pooled=v_pooled, **out)
     schedule = make_schedule(globs, blocks, flags, prefix, spans)
     queues = assign_to_sms("rr", schedule=schedule)
     tensorize_instructions(globs, queues)
@@ -132,8 +134,10 @@ def run(mk, api, name, text, audio, sparsity, exempt, write_scores):
     score_err = ""
     if write_scores:
         err = ((out["vsa_scores"] - scores[0]).abs().max() / scores.abs().max()).item()
-        score_err = f"  scores max_rel_err={err:.2e}"
-        ok &= err < 1e-5
+        coarse = torch.softmax(scores[0], dim=-1) @ v_pooled
+        coarse_err = ((out["vsa_coarse"] - coarse).abs().max() / coarse.abs().max()).item()
+        score_err = f"  scores max_rel_err={err:.2e}  coarse max_rel_err={coarse_err:.2e}"
+        ok &= err < 1e-5 and coarse_err < 1e-4
     print(f"{name:10s}  tiles={tiles}  prefix={prefix}  flags={flags}  spans={spans}  rows_match={rows_match:.6f}  "
           f"tiles_differ={differ}{' (near ties)' if differ and ties else ''}{score_err}  {'PASS' if ok else 'FAIL'}")
     return ok, {"case": name, "ours": gpu_ms(ours), "fastvideo": gpu_ms(fastvideo)}

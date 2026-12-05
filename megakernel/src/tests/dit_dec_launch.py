@@ -12,7 +12,7 @@ from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep
 import dec_block as dec  # decoder weights and buffers; it also puts stages/video_decoder on sys.path
 from decoder import decoder_schedule
 from dit_block import DitBlock, random_model
-from instructions import DEC_BLOCKS, GemmFc2, H3Globals, NoOp
+from instructions import DEC_BLOCKS, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 
 CASES = {"832x480": (dict(video=(37, 15, 26)), 12), "1344x768": ({}, 28)}  # DiT sizes, decoder tiles per call
@@ -43,18 +43,15 @@ def main():
     model = random_model(**sizes)
     w, x0, angle = decoder_inputs(tiles, dev)
 
-    # one launch: the decoder's first rowquants wait on "dit_done", which every FC2 instruction also signals
+    # one launch: the decoder's first rowquants wait on ("block",), which every FC2 instruction signals
     one = DitBlock.build(model)
     g = one.globs
     for key, value in {**w, **dec.buffers(dev, x0, angle)}.items():
         setattr(g, key, value)
     dec_nodes = decoder_schedule(g, tiles, dec.TOKENS, dec.BLOCKS, *DEC_EPS).dag_nodes
-    for node in one.dag_nodes:
-        if isinstance(node.instruction, GemmFc2):
-            node.instruction.signal = [node.instruction.signal, "dit_done"]
     for node in dec_nodes:
         if node.instruction.wait is None:
-            node.instruction.wait = "dit_done"
+            node.instruction.wait = ("block",)
     nodes = one.dag_nodes + dec_nodes
     tensorize_instructions(g, assign_to_sms("rr", schedule=Schedule(g, nodes, DAG_Node(NoOp(), []))))
     x_init = g.x.clone()

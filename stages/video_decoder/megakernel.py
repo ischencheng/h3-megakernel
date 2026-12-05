@@ -9,9 +9,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "megakernel" / "src"))
 
 from build import build
-from decoder import decoder_schedule
+from decoder import decoder_rows
 from instructions import DEC_BLOCKS, H3Globals
-from scheduler import assign_to_sms, tensorize_instructions
+from scheduler import set_queues
 
 from . import fused_block
 
@@ -58,8 +58,8 @@ class Decoder:
                               dec_s=torch.empty(rows, device=dev),
                               dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
                               dec_s_ffn=torch.empty(rows, device=dev))
-            schedule = decoder_schedule(globs, tiles, tokens, DEC_BLOCKS, *self.eps)
-            tensorize_instructions(globs, assign_to_sms("rr", schedule=schedule))
+            # blocks 0 and 1 by simulated list scheduling, copied for the later blocks (decoder.decoder_rows)
+            set_queues(globs, *decoder_rows(globs, tiles, tokens, DEC_BLOCKS, *self.eps), timings=False)
             self.runs[tiles, tokens] = globs
         return self.runs[tiles, tokens]
 

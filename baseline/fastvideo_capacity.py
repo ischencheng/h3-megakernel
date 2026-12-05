@@ -73,16 +73,25 @@ def main():
                              "with --arms, every arm after the warmup does")
     parser.add_argument("--arms", nargs="+", default=None,
                         help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
-                             "mlp_one_launch (mlp_swap.py) or fastvideo, fused, megakernel (vae_swap.py)")
-    parser.add_argument("--swap", choices=("mlp", "vae"), default="mlp",
-                        help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py)")
+                             "mlp_one_launch (mlp_swap.py), fastvideo, fused, megakernel (vae_swap.py) "
+                             "or fastvideo, megakernel (dit_swap.py)")
+    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "full", "one"), default="mlp",
+                        help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py), "
+                             "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py), full: both "
+                             "(full_swap.py), one: full_swap's arms and one_launch, the last step's DiT blocks and the "
+                             "video decoder in one launch (one_launch.py)")
     parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
     parser.add_argument("--empty-cache", action="store_true",
                         help="release PyTorch's cached memory before each request, so each peak is that request's own")
     parser.add_argument("--no-checks", action="store_true", help="skip vae_swap.py's checks against fp32")
+    parser.add_argument("--profile-block", action="store_true",
+                        help="dit_swap.py: block 0 of the second step inside cudaProfilerStart/Stop, and the megakernel's "
+                             "per-SM timings of it")
     args = parser.parse_args()
     if args.no_checks:
         os.environ["H3MK_VAE_CHECK"] = "0"
+    if args.profile_block:
+        os.environ["H3MK_PROFILE_BLOCK"] = "1"
 
     OUT.mkdir(parents=True, exist_ok=True)
     os.environ.update(ENV)
@@ -128,6 +137,18 @@ def main():
         import vae_swap
 
         swap = vae_swap.VaeSwap()
+    elif args.arms and args.swap == "full":
+        import full_swap
+
+        swap = full_swap.FullSwap()
+    elif args.arms and args.swap == "one":
+        import one_launch
+
+        swap = one_launch.OneLaunch()
+    elif args.arms and args.swap == "dit":
+        import dit_swap
+
+        swap = dit_swap.DitSwap()
     elif args.arms:
         import mlp_swap
 

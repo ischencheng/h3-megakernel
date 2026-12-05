@@ -13,6 +13,8 @@
 #include "ops/dec_rowquant.cuh"
 #include "ops/dec_gemm.cuh"
 #include "ops/dec_attn.cuh"
+#include "ops/dit_head.cuh"
+#include "ops/dec_input.cuh"
 #include "pyutils/pyutils.cuh"
 #include <cute/arch/mma_sm120.hpp> // CUTLASS's NVFP4 mma
 
@@ -29,7 +31,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
                                       AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp,
-                                      DecRowquantOp, DecGemmOp, DecAttnOp>>(
+                                      DecRowquantOp, DecGemmOp, DecAttnOp, DitHeadOp, DecInputOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -77,6 +79,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::q2k_num,
         &globals_t::q2k_quad,
         &globals_t::vsa_scores,
+        &globals_t::vsa_coarse,
         &globals_t::attn_q,
         &globals_t::attn_q_scales,
         &globals_t::attn_k,
@@ -104,5 +107,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::dec_cos,
         &globals_t::dec_sin,
         &globals_t::row_map,
-        &globals_t::tile_rows);
+        &globals_t::tile_rows,
+        &globals_t::head_norm,
+        &globals_t::head_table,
+        &globals_t::head_index,
+        &globals_t::head_w,
+        &globals_t::head_b,
+        &globals_t::head_v,
+        &globals_t::din_vidx,
+        &globals_t::din_lidx,
+        &globals_t::din_latents,
+        &globals_t::din_params,
+        &globals_t::din_conv,
+        &globals_t::din_proj,
+        &globals_t::din_reg);
 }

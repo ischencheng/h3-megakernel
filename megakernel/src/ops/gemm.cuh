@@ -148,6 +148,7 @@ struct GemmT : megakernel::NoOp<config> {
             if (kittens::laneid() != 0) return; // one thread issues every block load
             wait_for_producers(g, s);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
+            const int layer = s.instruction()[LAYER_WORD]; // B and SFB are this layer's weight
             const auto &[A, SFA, B, SFB] = operands(g);
             using tile_t = kittens::st_fp8e4m3<128, CHUNK_COLS / 2>;
             using wide_t = kittens::st_fp8e4m3<BN, CHUNK_COLS / 2>; // B: 256 rows, one TMA
@@ -165,10 +166,10 @@ struct GemmT : megakernel::NoOp<config> {
                 auto &sfb0 = *reinterpret_cast<sf_t *>(page + SFB_OFF), &sfb1 = *reinterpret_cast<sf_t *>(page + SFB_OFF + 512);
                 kittens::tma::expect(s.semaphores()[slot], a, b, sfa, sfb0, sfb1);
                 megakernel::tma::load_async(a, A, {0, 0, row_tile, i}, s.semaphores()[slot]);
-                megakernel::tma::load_async(b, B, {0, 0, col_tile, i}, s.semaphores()[slot]);
+                megakernel::tma::load_async(b, B, {0, layer, col_tile, i}, s.semaphores()[slot]);
                 megakernel::tma::load_async(sfa, SFA, {0, 0, row_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
-                megakernel::tma::load_async(sfb0, SFB, {0, 0, 2 * col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
-                megakernel::tma::load_async(sfb1, SFB, {0, 0, (2 * col_tile + 1) * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb0, SFB, {0, layer, 2 * col_tile * K_STEPS + i, 0}, s.semaphores()[slot]);
+                megakernel::tma::load_async(sfb1, SFB, {0, layer, (2 * col_tile + 1) * K_STEPS + i, 0}, s.semaphores()[slot]);
             }
         }
     };
@@ -285,7 +286,8 @@ struct GemmT : megakernel::NoOp<config> {
             if constexpr (OPCODE == OPCODE_GEMM_QKV) { // col0 / 128 = section * 56 + head
                 const int section = col0 / H3_ATTN_DIM, head = (col0 % H3_ATTN_DIM) / H3_HEAD_DIM;
                 // every lane runs the norm (it shuffles within quads); rope tables cover whole 128-row tiles
-                if (section < 2) qk_norm_rope(g, y, row, (section == 0 ? g.q_norm_weight : g.k_norm_weight).raw_ptr);
+                if (section < 2) qk_norm_rope(g, y, row, (section == 0 ? g.q_norm_weight : g.k_norm_weight).raw_ptr +
+                                                         s.instruction()[LAYER_WORD] * H3_HEAD_DIM); // this layer's weight
                 int dst_row = row;
                 if (s.instruction()[4]) { // compact rows: scatter into tile order, never touching pad rows (they stay zero)
                     if (row >= g.row_map.cols()) return;
@@ -299,7 +301,8 @@ struct GemmT : megakernel::NoOp<config> {
                 if (row >= g.x.rows()) return; // pad rows past S
                 const int t = g.adaln_index.raw_ptr[row];
                 const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
-                const kittens::bf16 *gate = g.adaln_table.raw_ptr + (long long)t * g.adaln_table.cols() + gate_off + col0 + 2 * tid;
+                const kittens::bf16 *gate = g.adaln_table.raw_ptr + ((long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() + t) *
+                                            g.adaln_table.cols() + gate_off + col0 + 2 * tid; // this layer's table
                 kittens::bf16 *x = g.x.raw_ptr + (long long)row * HIDDEN_DIM + col0 + 2 * tid;
                 #pragma unroll
                 for (int c = 0; c < 2; c++) { // 8 column pairs at a time: their loads in flight together, registers bounded

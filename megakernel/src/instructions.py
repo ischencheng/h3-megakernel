@@ -77,6 +77,7 @@ DUMMIES = {
     "q2k_num": ((56, 1), torch.int32),
     "q2k_quad": ((56, 1, 1), torch.uint8),
     "vsa_scores": ((56, 1, 1), torch.float32),
+    "vsa_coarse": ((56, 1, 128), torch.float32),
     "attn_q": ((1, 128, 64), torch.uint8),
     "attn_q_scales": ((2, 512), torch.uint8),
     "attn_k": ((1, 128, 64), torch.uint8),
@@ -105,6 +106,19 @@ DUMMIES = {
     "dec_sin": ((128, 48), torch.float32),
     "row_map": ((1,), torch.int32),
     "tile_rows": ((1,), torch.int32),
+    "head_norm": ((1, H), torch.bfloat16),
+    "head_table": ((1, 2 * H), torch.float32),
+    "head_index": ((128,), torch.int32),
+    "head_w": ((2 * 96, H), torch.bfloat16),
+    "head_b": ((96,), torch.float32),
+    "head_v": ((128, 96), torch.float32),
+    "din_vidx": ((128, 24), torch.int32),
+    "din_lidx": ((128, 24), torch.int32),
+    "din_latents": ((1, 96), torch.float32),
+    "din_params": ((49,), torch.float32),
+    "din_conv": ((24, 25), torch.float32),
+    "din_proj": ((2048, 25), torch.float32),
+    "din_reg": ((5, 2048), torch.float32),
 }
 
 
@@ -154,6 +168,7 @@ class H3Globals(BaseGlobals):
     q2k_num: Tensor | None = None
     q2k_quad: Tensor | None = None
     vsa_scores: Tensor | None = None
+    vsa_coarse: Tensor | None = None
     attn_q: Tensor | None = None
     attn_q_scales: Tensor | None = None
     attn_k: Tensor | None = None
@@ -182,6 +197,19 @@ class H3Globals(BaseGlobals):
     dec_sin: Tensor | None = None
     row_map: Tensor | None = None
     tile_rows: Tensor | None = None
+    head_norm: Tensor | None = None
+    head_table: Tensor | None = None
+    head_index: Tensor | None = None
+    head_w: Tensor | None = None
+    head_b: Tensor | None = None
+    head_v: Tensor | None = None
+    din_vidx: Tensor | None = None
+    din_lidx: Tensor | None = None
+    din_latents: Tensor | None = None
+    din_params: Tensor | None = None
+    din_conv: Tensor | None = None
+    din_proj: Tensor | None = None
+    din_reg: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -203,6 +231,7 @@ class Instruction:
     # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
     signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
+    wait2 = None   # a second slot to wait on, or None
 
     @classmethod
     def opcode(cls) -> int:
@@ -580,3 +609,32 @@ class DecAttn(Instruction):
 
     def cost(self, globs: BaseGlobals) -> float:
         return 2
+
+
+OPCODE_DIT_HEAD = 17  # must match megakernel/src/h3.cuh
+
+
+# DitHeadOp in ops/dit_head.cuh: norm_out and proj_out of 128 compact rows of x into head_v
+@dataclass
+class DitHead(Instruction):
+    row_tile: int  # s.instruction()[1]
+    eps: int       # s.instruction()[2]: norm_out eps as float32 bits
+    twice: int = 0  # s.instruction()[3]: 1 = RMSNorm rounds to bf16 before its weight too (torch's composite rms_norm)
+    promote: int = 1  # s.instruction()[4]: 1 = x * (1 + scale) + shift in fp32 (the table is fp16 or fp32), 0 = in bf16
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DIT_HEAD
+
+
+OPCODE_DEC_INPUT = 18  # must match megakernel/src/h3.cuh
+
+
+# DecInputOp in ops/dec_input.cuh: 128 rows of the video decoder's input from head_v
+@dataclass
+class DecInput(Instruction):
+    row0: int  # s.instruction()[1]
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DEC_INPUT

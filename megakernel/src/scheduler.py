@@ -15,7 +15,9 @@ from instructions import (
     NoOp,
 )
 
+WAIT2_SLOT_WORD = 25  # words 25-26: a second slot to wait on and its count, 0 for none; must match h3.cuh
 SIGNAL_SLOT2_WORD = 27  # a second signal slot, 0 for none; must match h3.cuh
+LAYER_WORD = 28  # 0 here, set by dit_block.build_layers
 SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
 TIMING_SLOTS = 128 # timing output for measuring performance
@@ -249,13 +251,91 @@ def pool_assign_to_sms(
     return memory_queues + compute_queues
 
 
+@dataclass
+class SimState:
+    """when each SM is free and each slot complete at the end of a simulated schedule, in cost units"""
+    sm_free: list[float]
+    slot_time: dict
+
+
+def simulate_assign(instructions: list[Instruction], sm_count: int, cost, start: SimState | None = None,
+                    slot_ready: dict | None = None):
+    """list scheduling on modeled SMs: a free SM takes the ready instruction with the longest path to the end;
+    instructions in dependency order, so the queues follow one topological order and cannot deadlock"""
+    n = len(instructions)
+    costs = [float(cost(ins)) for ins in instructions]
+    signals = [signal_names(ins) for ins in instructions]
+    waits = [wait_names(ins) for ins in instructions]
+    known = dict(slot_ready or {})
+    left, waiters = {}, {}
+    for i in range(n):
+        for name in signals[i]:
+            left[name] = left.get(name, 0) + 1
+    for i in range(n):
+        for name in waits[i]:
+            if name in left:
+                waiters.setdefault(name, []).append(i)
+            else:
+                assert name in known, f"{instructions[i]} waits on {name}, which nothing signals"
+
+    # longest path to the end, through the slots
+    slot_bl, prio = {}, [0.0] * n
+    for i in range(n - 1, -1, -1):
+        prio[i] = costs[i] + max((slot_bl.get(name, 0.0) for name in signals[i]), default=0.0)
+        for name in waits[i]:
+            slot_bl[name] = max(slot_bl.get(name, 0.0), prio[i])
+
+    pending = [sum(name in left for name in waits[i]) for i in range(n)]
+    ready = [max((known[name] for name in waits[i] if name in known), default=0.0) for i in range(n)]
+    slot_time = {}
+    released = [(ready[i], -prio[i], i) for i in range(n) if pending[i] == 0]  # inputs complete at ready[i]
+    heapq.heapify(released)
+    avail = []  # inputs complete by now: (-prio, index)
+    sm_free = list(start.sm_free) if start is not None else [0.0] * sm_count
+    sm_heap = [(t, s) for s, t in enumerate(sm_free)]
+    heapq.heapify(sm_heap)
+    queues = [[] for _ in range(sm_count)]
+    for _ in range(n):
+        t, s = heapq.heappop(sm_heap)
+        while released and released[0][0] <= t:
+            r, p, i = heapq.heappop(released)
+            heapq.heappush(avail, (p, i))
+        if not avail:  # this SM idles until the next instruction's inputs are complete
+            r, p, i = heapq.heappop(released)
+            t = r
+            heapq.heappush(avail, (p, i))
+            while released and released[0][0] <= t:
+                r, p, i = heapq.heappop(released)
+                heapq.heappush(avail, (p, i))
+        _, i = heapq.heappop(avail)
+        end = max(t, ready[i]) + costs[i]
+        queues[s].append(instructions[i])
+        heapq.heappush(sm_heap, (end, s))
+        for name in signals[i]:
+            slot_time[name] = max(slot_time.get(name, 0.0), end)
+            left[name] -= 1
+            if left[name] == 0:
+                for w in waiters.get(name, ()):
+                    ready[w] = max(ready[w], slot_time[name])
+                    pending[w] -= 1
+                    if pending[w] == 0:
+                        heapq.heappush(released, (ready[w], -prio[w], w))
+    assert all(v == 0 for v in left.values()), "some instructions never became ready"
+    sm_end = [0.0] * sm_count
+    for t, s in sm_heap:
+        sm_end[s] = t
+    return queues, SimState(sm_end, slot_time)
+
+
 def assign_to_sms(
     mode: str,
     schedule: Schedule | None = None,
     instructions: list[Instruction] | None = None,
     sm_count: int | None = None,
     memory_fraction: float | None = None,
+    cost=None,
 ):
+    """cost(ins): runtime for mode "sim" (simulate_assign)"""
     if schedule is not None:
         instructions = schedule.get_linear_instructions()
         sm_count = schedule.globs.sm_count()
@@ -269,6 +349,9 @@ def assign_to_sms(
         case "wave":
             assert schedule is not None, "wave mode needs a schedule"
             return wave_assign_to_sms(schedule)
+        case "sim":
+            assert cost is not None, "sim mode needs cost(ins)"
+            return simulate_assign(instructions, sm_count, cost)[0]
         case "dag":
             assert schedule is not None, "dag mode needs a schedule"
             return assign_dag_to_sms(schedule)
@@ -289,8 +372,14 @@ def assign_slots(instructions: list[Instruction]):
             slots.setdefault(name, len(slots) + 1)
             counts[name] = counts.get(name, 0) + 1
     for ins in instructions:
-        assert ins.wait is None or ins.wait in slots, f"{ins} waits on {ins.wait}, which nothing signals"
+        for name in wait_names(ins):
+            assert name in slots, f"{ins} waits on {name}, which nothing signals"
     return slots, counts
+
+
+def wait_names(ins: Instruction) -> list:
+    """The slot names an instruction waits on: ins.wait, then ins.wait2"""
+    return [name for name in (ins.wait, ins.wait2) if name is not None]
 
 
 def signal_names(ins: Instruction) -> list:
@@ -304,11 +393,12 @@ def signal_names(ins: Instruction) -> list:
 
 def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
-    num_padding = SIGNAL_SLOT2_WORD - len(serialized)
-    assert num_padding >= 0
+    num_padding = WAIT2_SLOT_WORD - len(serialized)
+    assert num_padding >= 0, f"{instruction} needs {len(serialized)} words, {WAIT2_SLOT_WORD} are free"
     names = signal_names(instruction) + [None, None]
+    wait2 = [slots.get(instruction.wait2, 0), counts.get(instruction.wait2, 0)]
     barrier_words = [slots.get(names[0], 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
-    return serialized + [0] * num_padding + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
+    return serialized + [0] * num_padding + wait2 + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
 
 
 def tensorize_instructions(
@@ -342,3 +432,13 @@ def tensorize_instructions(
     globs.instructions = serialized
     globs.timings = timings
     globs.barriers = torch.zeros(len(slots) + 1, dtype=torch.int32, device=device)
+
+
+def set_queues(g, per_sm: list[torch.Tensor], nslots: int, timings: bool = True):
+    """g.instructions from each SM's [n, 32] rows, padded with NoOps; g.sm_rows keeps the rows for appending"""
+    longest = max(t.shape[0] for t in per_sm)
+    g.sm_rows = per_sm
+    g.instructions = torch.stack([torch.cat([t, t.new_zeros(longest - t.shape[0], t.shape[1])]) for t in per_sm])
+    g.timings = torch.zeros(g.instructions.shape[0], longest if timings else 1, TIMING_SLOTS, dtype=torch.int32,
+                            device=g.instructions.device)  # 1 row: record nothing past the first instruction
+    g.barriers = torch.zeros(nslots + 1, dtype=torch.int32, device=g.instructions.device)

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.29)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(cta_time LANGUAGES CXX CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/NVBitTool.cmake")
+endif()
+add_nvbit_tool(cta_time)
