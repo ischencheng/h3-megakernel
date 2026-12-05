@@ -19,8 +19,9 @@ RES = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "megakernel" / "results
 SMS, US = 188, 2  # SM rows, raster step in microseconds
 MK_GHZ = 2.506  # megakernel SM clock: 135.47M cycles took 54.06 ms in dit_block_chain's timeline
 
-STAGES = ["NORM_MOD_QUANT", "GEMM_QKV", "VSA_SELECT", "ATTN_SPARSE", "ATTN_GATE", "GEMM_OUT", "GEMM_FC1", "GEMM_FC2"]  # opcode names
-COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+STAGES = ["NORM_MOD_QUANT", "GEMM_QKV", "VSA_SELECT", "ATTN_SPARSE", "ATTN_GATE", "GEMM_OUT", "GEMM_FC1", "GEMM_FC2",
+          "ATTN_QUANT"]  # opcode names; ATTN_QUANT is its own stage only on perf/realtime-480p
+COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#9a5b2c"]
 OTHER, IDLE, INK, MUTED = "#a3a3a0", "#ffffff", "#1f1f1e", "#6b6b68"
 PALETTE = np.array([to_rgb(c) for c in COLORS + [OTHER, IDLE]])
 OTHER_I, IDLE_I = len(COLORS), len(COLORS) + 1
@@ -30,7 +31,7 @@ OTHER_I, IDLE_I = len(COLORS), len(COLORS) + 1
 FV_STAGE = {3: 0, 97: 0, **{i: 1 for i in [*range(11, 20), 79, 80, 81]}, **{i: 2 for i in range(20, 79)}, 82: 3,
             **{i: 4 for i in range(83, 94)}, **{i: 5 for i in range(94, 97)}, **{i: 6 for i in range(98, 102)},
             **{i: 7 for i in range(102, 106)}}
-MK_STAGE = {3: 0, 9: 1, 7: 2, 8: 3, 13: 4, 10: 5, 11: 6, 12: 7}  # opcode -> stage (opcode 3 is norm1 and norm2)
+MK_STAGE = {3: 0, 9: 1, 7: 2, 8: 3, 13: 4, 10: 5, 11: 6, 12: 7, 6: 8}  # opcode -> stage (opcode 3 is norm1 and norm2)
 
 
 def nvbit_spans():
@@ -93,7 +94,8 @@ def fastvideo():
 
 def megakernel():
     """(sm, busy_start_us, end_us, stage) per instruction; busy starts once its inputs are ready"""
-    d = torch.load(RES / "bubbles-nsys-1222" / "megakernel_block0.pt", map_location="cpu")
+    path = RES / "bubbles-nsys-1222" / "megakernel_block0.pt"
+    d = torch.load(path if path.exists() else RES / "megakernel_block0.pt", map_location="cpu")  # else ours only
     op, s, e, rd = (d[k].long().numpy() for k in ("opcode", "start", "end", "ready"))
     valid = op > 0
     t0 = s[valid].min()
@@ -138,8 +140,9 @@ def stage_strip(ax, spans, xmax):
 
 
 def main():
-    fv, source = fastvideo()
-    fv_span = max(s + d for s, d, _, _ in fv)
+    ours_only = not (RES / "bubbles-nsys-1222").exists()  # only megakernel_block0.pt: draws bubbles_megakernel.png in RES
+    fv, source = ([], None) if ours_only else fastvideo()
+    fv_span = max((s + d for s, d, _, _ in fv), default=0)
     mk, d = megakernel()
     mk_span = max(e for _, _, e, _ in mk)
     xmax = max(fv_span, mk_span) / 1e3 * 1.01
@@ -155,13 +158,14 @@ def main():
             grid[sm, b(s):b(e) + 1] = st
 
     fv_grid, mk_grid = raster(xmax * 1e3, paint_fv), raster(xmax * 1e3, paint_mk)
-    fv_idle = (fv_grid[:, :int(fv_span / US)] == IDLE_I).mean()
+    fv_idle = 0 if ours_only else (fv_grid[:, :int(fv_span / US)] == IDLE_I).mean()
     mk_idle = (mk_grid[:, :int(mk_span / US)] == IDLE_I).mean()
-    attn = fv[82]
+    attn = None if ours_only else fv[82]
     legend = [Patch(color=c, label=n) for c, n in zip(COLORS, STAGES)] + [
         Patch(color=OTHER, label="adaLN / layout glue"), Patch(facecolor=IDLE, edgecolor=MUTED, label="idle (bubble)")]
 
-    for name, pairs in [("bubbles_fastvideo", [0]), ("bubbles_megakernel", [1]), ("bubbles", [0, 1])]:
+    figures = [("bubbles_fastvideo", [0]), ("bubbles_megakernel", [1]), ("bubbles", [0, 1])]
+    for name, pairs in figures[1:2] if ours_only else figures:
         rows = [0.18, 2.2, 0.45, 0.18, 2.2][:3 * len(pairs) - 1]  # strip, SMs, spacer, strip, SMs
         fig, axes = plt.subplots(len(rows), 1, figsize=(14, 1.3 + 2.4 * len(pairs)), sharex=True,
                                  gridspec_kw={"height_ratios": rows, "hspace": 0.08})
@@ -188,7 +192,7 @@ def main():
         fig.legend(handles=legend, loc="lower center", ncol=5, frameon=False, fontsize=9,
                    bbox_to_anchor=(0.5, 0.0))
         fig.subplots_adjust(left=0.05, right=0.99, top=0.9 if len(pairs) == 1 else 0.94, bottom=0.3 if len(pairs) == 1 else 0.16)
-        fig.savefig(ROOT / "img" / f"{name}.png", dpi=150, facecolor=fig.get_facecolor())
+        fig.savefig((RES if ours_only else ROOT / "img") / f"{name}.png", dpi=150, facecolor=fig.get_facecolor())
         plt.close(fig)
     print(f"fastvideo {fv_span / 1e3:.2f} ms idle {fv_idle:.1%}; megakernel {mk_span / 1e3:.2f} ms idle {mk_idle:.1%}")
 
