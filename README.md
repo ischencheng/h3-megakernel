@@ -15,7 +15,9 @@ https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
 
 # Motivation
-Fast inference on large AI models is difficult, and yet extremely valuable - massive economic and convenience benefits arise from running large AI models efficiently in datacenters or on personal computers. A vast depth of techniques exist to accelerate the speed of these models, many of them involving lower level GPU programming. AI models are defined by their architecture, a blueprint of neural network layers and processing steps to turn an input, like a prompt, into an output, like an answer. Calculating the output of these layers, concretely, boils down to executing a strict sequence of GPU-friendly operations, like matrix multiplication for example. It makes sense, then, that the faster you can run each individual operation, usually executed as a separate GPU kernel, the faster the inference of your overall AI model will be! A large amount of GPU engineering effort has historically been poured into speeding up these highly performant kernels.
+Fast inference on large AI models is difficult, and yet extremely valuable - massive economic and convenience benefits arise from running large AI models efficiently in datacenters or on personal computers. A vast depth of techniques exist to accelerate the speed of these models, many of them involving lower level GPU programming. AI models are defined by their architecture, a blueprint of neural network layers and processing steps to turn an input, like a prompt, into an output, like an answer.
+
+Calculating the output of these layers, concretely, boils down to executing a strict sequence of GPU-friendly operations, like matrix multiplication for example. It makes sense, then, that the faster you can run each individual operation, usually executed as a separate GPU kernel, the faster the inference of your overall AI model will be! A large amount of GPU engineering effort has historically been poured into speeding up these highly performant kernels.
 
 Running the calculations for a capable AI model can easily result in several thousand to millions of kernel launches depending on various factors, even for optimized libraries. Recently, emerging research has looked into reducing the time spent *between* operations. The pinnacle of this idea is the **megakernel**, a technique pioneered by Stanford lab [Hazy Research](https://hazyresearch.stanford.edu/) where the entire sequence of operations within an AI model's architecture is explicitly written into a single kernel. Megakernels expose far more opportunities for fine-grained scheduling and synchronization between operations across the SMs and warps of a GPU, eliminating pockets of idle time called bubbles.
 
@@ -36,17 +38,17 @@ A user types in a prompt in English, which gets encoded into a context-aware rep
 
 Neural networks in general can be thought of as massive functions that are parameterized by many (several billion in the case of H3) weights (also called parameters) that are learned during the training process. Passing the input through this sequence of blocks, then, is equivalent to applying the learned weights of H3 on the input via various operations, like GEMM, attention, adaptive layer normalization, and more. To do so, the entirety of these learned weights need to be resident on RAM during inference. For the original H3 specifically, this came out to be somewhere around 70 billion parameters, which, at a precision of 16 bits per weight, comes out to 144 GB needed to simply load the model in.
 
-We chose FastVideo's smaller version of H3, [FastH3](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4), instead, which features a much smaller DiT and stores weights in NVFP4, which specifies 4 bits per parameter.
+We chose FastVideo's smaller version of H3, [FastH3](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4), instead, which features a much smaller DiT and stores quantized weights in NVFP4, which specifies 4 bits per parameter (as opposed to the 16 bits of standard H3). Additionally, it reduces the number of denoising steps significantly from 50 to 8, resulting in an acceptable quality/speed tradeoff which is perfect for our experimentation. 
 
 Let's take a close look at each of these of these blocks. The encoder here is a trivially small part of the entire runtime, and so we didn't focus on it in this project.
 
 ![DiT](img/dit.png)
 
-the dit starts with noise for the latents, pass through transformer 50 times, whole thing gets done 8 times. 
+DiT, or Diffusion Transformer, is the bulk of the inference time when serving Minimax H3, and thus was a significant point of focus for our project. At its core, a diffusion transformer begins with noise representing video and audio latents. These latent representations of the final video and audio are mapped into embeddings in the hidden dimension (in our case, 5376 16-bit (bf16) values). Hidden rows for audio values, and the text prompt (which is encoded by a Qwen language model) are added together in one big matrix (stored as `x` in the GPU's global memory). 50 [transformer blocks](https://en.wikipedia.org/wiki/Transformer_(deep_learning)) then update these values based on attention between the text, video and audio tokens. Thus, at the start, the text will drive the pure noise video/audio tokens in a certain direction to more closely map the representation that the text embedded. After 50 rounds of this, the latents are formally updated based on the velocity of the change in the hidden dimension. This represents one "denoising step". Our model has 8 sequential denoising steps, after which the latents represent the videos which we have produced in this repo.
 
 ![decoder](img/decoder.png)
 
-decoder has a bunch of stuff.
+Once we have video and audio latents, what remains is converting them into an actual `.mp4` file which can be consumed by humans. That is the job of the decoder portion. The decoder portion also uses a similar transformer architecture and runs 26 times. You can think of it as analgous to one of the 8 denoising steps described above, but with the job of ultimately mapping our denoised latents until a pixel tile which is an actual portion of the frame of our video.
 
 
 ## Hazy Megakernel Framework
