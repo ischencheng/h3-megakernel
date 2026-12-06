@@ -44,7 +44,11 @@ image = (
                   " && cmake --build build && find build -name 'cta_time*.so'")
     # H3MK_EXT_DIR keeps the decoder kernels' build (stages/video_decoder) across runs
     .env({"HF_HOME": "/cache/hf", "HF_XET_HIGH_PERFORMANCE": "1", "H3MK_DATA": "/tmp/h3mk-data",
-          "H3MK_EXT_DIR": "/cache/h3mk-ext"})
+          "H3MK_EXT_DIR": "/cache/h3mk-ext",
+          # kept across runs: flashinfer's JIT kernels, torch.compile's (the VAE), the h3 megakernel's nvcc build
+          "FLASHINFER_WORKSPACE_BASE": "/cache/flashinfer", "TORCHINDUCTOR_CACHE_DIR": "/cache/inductor",
+          "TORCH_EXTENSIONS_DIR": "/cache/torch-ext",
+          "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})  # less memory lost to fragmentation
     .add_local_dir(HERE, "/root/baseline", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "harness", "/root/h3mk/harness", ignore=["**/__pycache__/**"])
     .add_local_dir(HERE.parent / "stages", "/root/h3mk/stages", ignore=["**/__pycache__/**"])
@@ -107,7 +111,7 @@ def run(run_id: str, script: str, argv: list[str], nsys: bool = False, ncu: str 
                 break
         proc.wait()
     if nsys and (out / "request.nsys-rep").exists():
-        subprocess.run([_tool("nsys"), "stats", "--report", "nvtx_gpu_proj_sum,cuda_gpu_kern_sum,cuda_gpu_trace", "--format", "csv",
+        subprocess.run([_tool("nsys"), "stats", "--report", "nvtx_gpu_proj_sum,nvtx_gpu_proj_trace,cuda_gpu_kern_sum,cuda_gpu_trace", "--format", "csv",
                         "--output", str(out / "request"), str(out / "request.nsys-rep")])
     if ncu and (out / "kernels.ncu-rep").exists():  # every metric, with per-SM values where a metric has them
         with open(out / "kernels.csv", "w") as f:

@@ -29,6 +29,7 @@ using config = megakernel::default_config;
 #define OPCODE_DEC_ATTN 16 // video decoder: attention of one tile
 #define OPCODE_DIT_HEAD 17 // DiT output head: norm_out and proj_out of 128 rows, the velocity
 #define OPCODE_DEC_INPUT 18 // video decoder input from the velocity: Euler step, post_quant_conv and proj_in
+#define OPCODE_DIT_STEP 19 // a denoising step's start on 128 rows: scheduler update of the latents, proj_in into x
 
 // constants for h3 architecture
 
@@ -58,7 +59,7 @@ using config = megakernel::default_config;
 
 #define H3_VIDEO_TOKENS 37296
 #define H3_AUDIO_TOKENS 414
-#define H3_NUM_TILES 668
+#define H3_NUM_TILES 704
 
 // constants for the h3 video decoder: 26 vit blocks of 32 heads of 64
 #define DEC_BLOCKS 26
@@ -109,6 +110,8 @@ struct globals_t {
     using dec_rows_t = kittens::gl<float, 1, 1, -1, DEC_HIDDEN>; // [rows, 2048] fp32 residual stream
     using dec_table_t = kittens::gl<float, 1, 1, -1, -1>; // [entries, columns]
     using dec_vec_t = kittens::gl<float, 1, 1, 1, -1>; // per row or per channel
+    using step_w_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_VIDEO_LATENT_CHANNELS, kittens::st_bf<64, 32>>; // [2 x 5376, 96]
+    using step_aw_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_AUDIO_LATENT_CHANNELS, kittens::st_bf<64, 32>>; // [2 x 5376, 32]
     using dec_heads_t = kittens::gl<kittens::half, -1, -1, DEC_HEADS, DEC_HEAD_DIM,
                                     kittens::tma::descriptor<kittens::st_hf<128, DEC_HEAD_DIM>, 1>,
                                     kittens::tma::descriptor<kittens::st_hf<64, DEC_HEAD_DIM>, 1>,
@@ -196,12 +199,25 @@ struct globals_t {
     hidden_col_t head_w;     // [2 x 96, 5376] proj_out's fp32 weight as bf16 high halves, then low halves
     dec_vec_t head_b;        // [96] proj_out bias, fp32
     dec_table_t head_v;      // [S, 96] fp32 velocity of each compact row
+    hidden_col_t head_aw;    // [2 x 32, 5376] audio_proj_out's fp32 weight as bf16 high halves, then low halves
+    dec_vec_t head_ab;       // [32] audio_proj_out bias, fp32
+    dec_table_t head_a;      // [S, 32] fp32 audio velocity of each compact row, written on tiles with DitHead.audio
     int_table_t din_vidx, din_lidx; // [decoder rows, 24] element of head_v / din_latents each channel reads
     dec_table_t din_latents; // [video rows, 96] x_t, the latents the last step starts from
     dec_vec_t din_params;    // [49] the last step's 1 - t (x0 = x + (1 - t) v), then latents_mean, latents_std
     dec_table_t din_conv;    // [24, 25] post_quant_conv weight | bias
     dec_table_t din_proj;    // [2048, 25] proj_in weight | bias
     dec_rows_t din_reg;      // [5, 2048] the register tokens, then the cls token (zeros)
+
+    // DIT_STEP: the latents live here for the whole launch, and each step's x is made from them
+    dec_table_t step_lat;    // [rows, 96] fp32 latents per compact row, updated in place each step: a video row's 96,
+                             // an audio row's 32 in columns 0-31; zero elsewhere
+    hidden_col_t step_text;  // [text tokens, 5376] bf16 _refined_text rows, put back into x every step
+    token_index_t step_src;  // [rows] per compact row: its row of step_text, -2 video, -3 audio, -1 pad
+    step_w_t step_w;         // [2 x 5376, 96] proj_in's fp32 weight as bf16 high halves, then low halves
+    dec_vec_t step_b;        // [5376] proj_in bias, fp32
+    step_aw_t step_aw;       // [2 x 5376, 32] audio_proj_in's fp32 weight as bf16 high halves, then low halves
+    dec_vec_t step_ab;       // [5376] audio_proj_in bias, fp32
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x
@@ -220,13 +236,17 @@ __device__ inline void fence_reads_before_tma() {
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words
 
-#define WAIT2_SLOT_WORD 25 // a second slot to wait on, e.g. the layer before's last readers of a buffer
-#define WAIT2_COUNT_WORD 26 // 0 = no second wait
-#define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
-#define LAYER_WORD 28 // which DiT block's weights and AdaLN table to use
-#define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
-#define WAIT_SLOT_WORD 30
-#define WAIT_COUNT_WORD 31 // 0 = no wait
+// words 0-8 are the op's own; 16 words, 64 bytes, per instruction (config.cuh)
+#define LAYER_STEP_WORD 9 // denoising step << 16 | DiT block: which block's weights, which step's tables
+#define WAIT2_SLOT_WORD 10 // a second slot to wait on, e.g. the layer before's last readers of a buffer
+#define WAIT2_COUNT_WORD 11 // 0 = no second wait
+#define SIGNAL_SLOT2_WORD 12 // a second slot to increment, for output that two waiters' slots cover; 0 = none
+#define SIGNAL_SLOT_WORD 13 // 0 = nobody waits on this instruction
+#define WAIT_SLOT_WORD 14
+#define WAIT_COUNT_WORD 15 // 0 = no wait
+
+__device__ inline int ins_layer(const int *ins) { return ins[LAYER_STEP_WORD] & 0xffff; } // the DiT block
+__device__ inline int ins_step(const int *ins) { return ins[LAYER_STEP_WORD] >> 16; } // the denoising step
 
 // spin until barrier slot `slot` reaches `count`, one thread
 template <typename globals>

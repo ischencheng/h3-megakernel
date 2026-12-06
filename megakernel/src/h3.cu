@@ -15,6 +15,7 @@
 #include "ops/dec_attn.cuh"
 #include "ops/dit_head.cuh"
 #include "ops/dec_input.cuh"
+#include "ops/dit_step.cuh"
 #include "pyutils/pyutils.cuh"
 #include <cute/arch/mma_sm120.hpp> // CUTLASS's NVFP4 mma
 
@@ -31,7 +32,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // remaining python args, which are the input weights and output weight storage
     kittens::py::bind_kernel<megakernel::mk<config, globals_t,
                                       AddOneOp, NormModQuantOp, GemmOp, GemmQkvOp, GemmOutOp, GemmFc1Op, GemmFc2Op, VsaPoolOp, AttnQuantOp, VsaSelectOp, AttnSparseOp, AttnGateOp,
-                                      DecRowquantOp, DecGemmOp, DecAttnOp, DitHeadOp, DecInputOp>>(
+                                      DecRowquantOp, DecGemmOp, DecAttnOp, DitHeadOp, DecInputOp, DitStepOp>>(
         m, "h3",
         &globals_t::instructions, // these are the 4 args
         &globals_t::timings,
@@ -114,11 +115,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::head_w,
         &globals_t::head_b,
         &globals_t::head_v,
+        &globals_t::head_aw,
+        &globals_t::head_ab,
+        &globals_t::head_a,
         &globals_t::din_vidx,
         &globals_t::din_lidx,
         &globals_t::din_latents,
         &globals_t::din_params,
         &globals_t::din_conv,
         &globals_t::din_proj,
-        &globals_t::din_reg);
+        &globals_t::din_reg,
+        &globals_t::step_lat,
+        &globals_t::step_text,
+        &globals_t::step_src,
+        &globals_t::step_w,
+        &globals_t::step_b,
+        &globals_t::step_aw,
+        &globals_t::step_ab);
 }

@@ -10,7 +10,7 @@ namespace controller {
 template <typename config, typename globals>
 __device__ void inline store_timings(int *timings, int instruction_index,
                                      const globals &g) {
-    constexpr int bytes = config::TIMING_WIDTH * sizeof(int);
+    constexpr int bytes = config::TIMING_STORE_WIDTH * sizeof(int);
     uint32_t src_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(timings));
     uint64_t dst_ptr = (uint64_t)(&g.timings[kittens::coord<>{
         (int)(get_worker_id()), instruction_index, 0}]);

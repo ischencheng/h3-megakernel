@@ -72,10 +72,10 @@ class DitSwap:
                 "rope_cos": to_tiles(rotary_emb[0].to(bf16), 0), "rope_sin": to_tiles(rotary_emb[1].to(bf16), 0)}
 
     # weights, buffers and instructions; kept until the token layout changes
-    def build(self, meta, inputs):
+    def build(self, meta, inputs, **layers_kw):
         assert meta.exempt and not meta.dense_layers and not meta.pad_tokens
         shared = {k: v for k, v in inputs.items() if k != "adaln_table"}
-        self.g = build_layers(timings=False, models=[
+        self.g = build_layers(**{"timings": False, "mode": os.environ.get("H3MK_DIT_MODE", "sim"), **layers_kw}, models=[
             DitBlockModel(linears={**{n: linear(getattr(b.attn, n)) for n in ("to_q", "to_k", "to_v", "to_gate_compress", "to_out")},
                                    "fc_in": linear(b.ff.fc_in), "fc_out": linear(b.ff.fc_out)},
                           norm1=b.norm1.weight.to(bf16), norm2=b.norm2.weight.to(bf16),
@@ -84,6 +84,29 @@ class DitSwap:
                           prefix=meta.num_prefix_tiles, video_spans=meta.video_tile_spans,
                           sparsity=float(meta.VSA_sparsity), **shared)
             for i, b in enumerate(self.blocks)])
+
+    @torch.no_grad()
+    def share_weights(self):
+        """after build: FastVideo's NVFP4 weights of the blocks become views of the launch's stacked copies, so the GPU
+        holds one; fc_in stays FastVideo's own, the launch keeps it repacked (dit_block.repack_fc1)"""
+        g, freed = self.g, 0
+        for i, b in enumerate(self.blocks):
+            for packed, scales, lins in (("w_packed", "w_scales", [getattr(b.attn, n) for n in
+                                                                     ("to_q", "to_k", "to_v", "to_gate_compress")]),
+                                         ("w_out_packed", "w_out_scales", [b.attn.to_out]),
+                                         ("w_fc2_packed", "w_fc2_scales", [b.ff.fc_out])):
+                w, sf, r, q = getattr(g, packed)[i], getattr(g, scales)[i], 0, 0
+                for l in lins:  # rows of each linear, in the order block_weights concatenates them
+                    ow, osf = l._nvfp4_weight, l._nvfp4_weight_scale
+                    nw, ns = ow.shape[0], osf.numel() // 512
+                    new_w, new_sf = w[r:r + nw], sf[q:q + ns]
+                    assert torch.equal(new_w, ow.view(torch.uint8)) and torch.equal(new_sf.reshape(-1), osf.view(torch.uint8).reshape(-1))
+                    l._nvfp4_weight = new_w.view(ow.dtype).view(ow.shape)
+                    l._nvfp4_weight_scale = new_sf.view(osf.dtype).view(osf.shape)
+                    freed += ow.numel() * ow.element_size() + osf.numel() * osf.element_size()
+                    r, q = r + nw, q + ns
+                assert r == w.shape[0] and q == sf.shape[0]
+        return freed
 
     @torch.no_grad()
     def block(self, module, x, temb, adaln_indices, rotary_emb, seq_len):

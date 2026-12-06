@@ -17,8 +17,10 @@ from instructions import (
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import (
-    LAYER_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node, ScheduleBuilder,
-    assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_queues, simulate_assign,
+    INTS_PER_INSTRUCTION, LAYER_STEP_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node,
+    ScheduleBuilder,
+    assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_instructions, set_queues,
+    simulate_assign,
     tensorize_instructions,
 )
 
@@ -252,6 +254,9 @@ class DitBlock(ScheduleBuilder):
         # QKV of compact tile c signals slots c and c - 1, so slot c covers compact tiles c and c + 1
         one = lambda names: names[0] if len(names) == 1 else names
         gate_signal = lambda r: one([("gate", c) for c in block_ctiles(r)])
+        # key tiles a query block reads, the schedule's cost of its AttnSparse: prefix rows stay dense (VsaSelect)
+        sel = p.vsa_prefix * bool(p.vsa_flags & VsaSelect.EXEMPT) + sum(p.vsa_spans[2::3])
+        keys = lambda r: tiles if p.vsa_flags & VsaSelect.DENSE or 2 * r < p.vsa_prefix else min(sel, tiles)
         prev_fc2 = lambda c: None if not layered else ("prev_fc2", c) if overlap else ("prev_block",)  # block before
 
         if overlap:
@@ -261,7 +266,7 @@ class DitBlock(ScheduleBuilder):
             quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0], g),
                       [("pool", g), ("ready", g)]) for g in groups for r in blocks]
             # rows in order within a head group, so the out projection of the first rows starts early
-            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), keys(r)), ("ready", h // HEAD_GROUP),
                        [("sparse", r, h // HEAD_GROUP), ("sparse_all",)])
                       for g in groups for r in blocks for h in range(g * HEAD_GROUP, (g + 1) * HEAD_GROUP)]
             gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r, h // HEAD_GROUP), gate_signal(r))
@@ -272,7 +277,7 @@ class DitBlock(ScheduleBuilder):
                    for c in ctiles for n in range(qkv_cols)]
             quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0]),
                       [("pool", g), ("ready", g)]) for r in blocks for g in groups]
-            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), keys(r)), ("ready", h // HEAD_GROUP),
                        [("sparse", r), ("sparse_all",)]) for h in range(HEADS) for r in blocks]
             gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r), gate_signal(r))
                     for h in range(HEADS) for r in blocks]
@@ -323,13 +328,16 @@ class DitBlock(ScheduleBuilder):
 DIT_COSTS = {3: 0.29, 9: 0.055, 6: 0.109, 7: 0.052, 8: 0.074, 13: 0.008, 10: 0.070, 11: 0.050, 12: 0.131}
 
 
-def dit_cost(costs: dict | None = None):
-    """costs: {opcode: ms}, optionally {(ATTN_SPARSE, query block): ms} since the key count differs per row"""
+def dit_cost(costs: dict | None = None, ref_keys: int = 1):
+    """costs: {opcode: ms}, optionally {(ATTN_SPARSE, query block): ms} since the key count differs per row;
+    else an AttnSparse costs ATTN_SPARSE's ms scaled by its key tiles (num_blocks) over ref_keys"""
     table = costs or DIT_COSTS
 
     def cost(ins):
         if isinstance(ins, AttnSparse) and (ins.opcode(), ins.q_block) in table:
             return table[(ins.opcode(), ins.q_block)]
+        if isinstance(ins, AttnSparse):
+            return table.get(ins.opcode(), 0.0) * ins.num_blocks / ref_keys
         return table.get(ins.opcode(), 0.0)
     return cost
 
@@ -342,7 +350,7 @@ def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True
     sms = globs.sm_count()
     if mode == "rr":
         return round_robin_assign_to_sms(first, sms), round_robin_assign_to_sms(later, sms), first, (None, None)
-    cost = dit_cost(costs)
+    cost = dit_cost(costs, min(i.num_blocks for i in first if isinstance(i, AttnSparse)))  # rows that are not dense cost DIT_COSTS[8]
     q0, end = simulate_assign(first, sms, cost)
     prev = {("prev_block",): end.slot_time[("block",)], ("prev_sparse",): end.slot_time[("sparse_all",)],
             **{("prev_fc2", name[1]): t for name, t in end.slot_time.items() if name[0] == "fc2"}}
@@ -352,14 +360,16 @@ def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True
 
 def _serialize(queues, slots: dict, counts: dict, device) -> list[torch.Tensor]:
     """each SM's queue as an [n, 32] int32 tensor, not padded"""
-    return [torch.tensor([serialize_and_pad(ins, slots, counts) for ins in q] or [[0] * 32], dtype=torch.int32,
+    return [torch.tensor([serialize_and_pad(ins, slots, counts) for ins in q] or [[0] * INTS_PER_INSTRUCTION], dtype=torch.int32,
                          device=device)[:len(q)] for q in queues]
 
 
 def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = "sim", overlap: bool = True,
-                 costs: dict | None = None) -> DitBlockGlobals:
-    """one launch of len(models) blocks on models[0]'s inputs: block 0's queues, then a later block's queues
-    copied per layer with its own slots, layer and scalars"""
+                 costs: dict | None = None, steps: int = 1, head=None, step=None) -> DitBlockGlobals:
+    """one launch of steps x len(models) blocks on models[0]'s inputs: block 0's queues, then a later block's queues
+    copied per layer with its own slots, step, block and scalars; head(g, c): DIT_HEAD of compact row tile c, run
+    after every step but the last (pipeline.append_decoder adds the last step's); step(g, s, c): DIT_STEP of tile c
+    at the start of step s, which needs head"""
     g = DitBlock.make_globals(models[0])
     params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
     for name in list(weights[0]):
@@ -378,33 +388,94 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
     rows0, rows1 = _serialize(q0, slots, counts, dev), _serialize(q1, slots, counts, dev)
 
     first_rows, later_rows = torch.cat(rows0), torch.cat(rows1)  # SM after SM
-    layers = [_patch_layer(first_rows if l == 0 else later_rows, l, l * nslots, p, params[0])
-              for l, p in enumerate(params)]
-    # SM s runs its part of block 0, then of block 1, ...
+    B, L = len(models), steps * len(models)
+    # before step st's blocks, per row tile c, round robin over SMs: step st - 1's head of c once its FC2 of that
+    # step's last block is done, then DIT_STEP(st, c) after it on the same SM; step 0 has only its DIT_STEPs
+    sms, heads, dsteps = len(q0), steps - 1 if head is not None else 0, steps if step is not None else 0
+    assert step is None or heads == steps - 1, "DIT_STEP reads the head of the step before"
+    ctiles = sorted(name[1] for name in slots if name[0] == "fc2")
+    n = len(ctiles)
+    head_base = L * nslots  # the heads' slots come after every layer's, then the DIT_STEPs'
+    step_base = head_base + heads * n
+    bslots, bcounts = {}, {}
+    for st in range(steps):
+        for i, c in enumerate(ctiles):
+            bslots[("fc2", st, c)] = ((st + 1) * B - 1) * nslots + slots[("fc2", c)]
+            bcounts[("fc2", st, c)] = counts[("fc2", c)]
+            bslots[("head", st, c)], bcounts[("head", st, c)] = head_base + 1 + st * n + i, 1
+            bslots[("dstep", st, c)], bcounts[("dstep", st, c)] = step_base + 1 + st * n + i, 1
+    before, norm1_wait = [], []  # per step: each SM's rows that run before its blocks, the slot of tile 0 norm1 waits on
+    for st in range(steps):
+        queues = [[] for _ in range(sms)]
+        for i, c in enumerate(ctiles):
+            if 0 < st <= heads:
+                ins = head(g, c)
+                ins.wait, ins.signal, ins.step = ("fc2", st - 1, c), ("head", st - 1, c), st - 1
+                queues[i % sms].append(ins)
+            if st < dsteps:
+                ins = step(g, st, c)
+                ins.wait, ins.signal, ins.step = ("head", st - 1, c) if st > 0 else None, ("dstep", st, c), st
+                queues[i % sms].append(ins)
+        if not any(queues):
+            before.append(None)
+            norm1_wait.append(None)
+            continue
+        before.append(_serialize(queues, bslots, bcounts, dev))
+        norm1_wait.append(step_base + 1 + st * n if st < dsteps else head_base + 1 + (st - 1) * n)
+
+    # every SM's queue written straight into one table, a layer patched at a time: its part of block 0, then of
+    # block 1, ..., each step's heads and DIT_STEPs before the step's blocks
     n0, n1 = [len(q) for q in q0], [len(q) for q in q1]
     off0, off1 = [0], [0]
     for a, b in zip(n0, n1):
         off0.append(off0[-1] + a)
         off1.append(off1[-1] + b)
-    per_sm = [torch.cat([layers[0][off0[s]:off0[s + 1]]] + [layers[l][off1[s]:off1[s + 1]] for l in range(1, len(layers))])
-              for s in range(len(q0))]
-    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, len(models)
+    lens = [n0[s] + (L - 1) * n1[s] + sum(b[s].shape[0] for b in before if b is not None) for s in range(sms)]
+    table = first_rows.new_zeros(sms, max(lens), first_rows.shape[1])
+    pos = [0] * sms
+
+    def put(s, rows):
+        table[s, pos[s]:pos[s] + rows.shape[0]] = rows
+        pos[s] += rows.shape[0]
+
+    ctile_t = torch.tensor(ctiles, dtype=first_rows.dtype, device=dev)
+    for l in range(L):
+        layer = _patch_layer(first_rows if l == 0 else later_rows, l % B, l * nslots, params[l % B], params[0], l // B)
+        rows_before = before[l // B] if l % B == 0 else None
+        if rows_before is not None:
+            # the step's norm1 of tile c waits on DIT_STEP of c (it writes x), or with no DIT_STEP on the head of c,
+            # so the step's first block writes x only after the head read it
+            norm1 = (layer[:, 0] == NormModQuant.opcode()) & (layer[:, 5] == 0)
+            i = torch.searchsorted(ctile_t, layer[norm1, 1]).to(layer.dtype)
+            layer[norm1, WAIT2_SLOT_WORD] = norm1_wait[l // B] + i
+            layer[norm1, WAIT2_SLOT_WORD + 1] = 1
+        off = off0 if l == 0 else off1
+        for s in range(sms):
+            if rows_before is not None:
+                put(s, rows_before[s])
+            put(s, layer[off[s]:off[s + 1]])
+    assert pos == lens
+    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, L
     g.layer_lens = (n0, n1)  # per SM: instructions of block 0 and of each later block, for first_layers
-    g.layer_end = ends[1] if len(models) > 1 else ends[0]  # simulated end of the last block, None for "rr"
-    set_queues(g, per_sm, len(models) * nslots, timings)
+    g.layer_end = ends[1] if L > 1 else ends[0]  # simulated end of the last block, None for "rr"
+    g.slot_end = step_base + dsteps * n  # appended instructions take their slots after this
+    set_instructions(g, table, lens, g.slot_end, timings)
     return g
 
 
 def first_layers(g, n: int) -> torch.Tensor:
     """build_layers' instructions for the first n blocks, each SM's queue cut after block n - 1"""
     n0, n1 = g.layer_lens
-    rows = [r[:a + (n - 1) * b] for r, a, b in zip(g.sm_rows, n0, n1)]
-    longest = max(r.shape[0] for r in rows)
-    return torch.stack([torch.cat([r, r.new_zeros(longest - r.shape[0], r.shape[1])]) for r in rows])
+    cut = [a + (n - 1) * b for a, b in zip(n0, n1)]
+    out = g.instructions[:, :max(cut)].clone()
+    for s, c in enumerate(cut):
+        out[s, c:] = 0  # NoOps
+    return out
 
 
-def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams) -> torch.Tensor:
-    """base's instructions for block `layer`: its slots (ids + shift), weights and scalars"""
+def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams,
+                 step: int = 0) -> torch.Tensor:
+    """base's instructions for block `layer` of denoising step `step`: its slots (ids + shift), weights, tables and scalars"""
     assert (p.vsa_flags, p.vsa_spans, p.vsa_prefix) == (p0.vsa_flags, p0.vsa_spans, p0.vsa_prefix)
     signal, wait, count = SIGNAL_SLOT_WORD, SIGNAL_SLOT_WORD + 1, SIGNAL_SLOT_WORD + 2
     wait2, count2 = WAIT2_SLOT_WORD, WAIT2_SLOT_WORD + 1
@@ -412,7 +483,7 @@ def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, 
     norm1, norm2 = is_op(NormModQuant) & (base[:, 5] == 0), is_op(NormModQuant) & (base[:, 5] == 1)
     qkv = is_op(GemmQkv)
     ins = base.clone()
-    ins[:, LAYER_WORD] = layer
+    ins[:, LAYER_STEP_WORD] = (step << 16) | layer
     for word, present in ((signal, base[:, signal] > 0), (SIGNAL_SLOT2_WORD, base[:, SIGNAL_SLOT2_WORD] > 0),
                           (wait, base[:, count] > 0), (wait2, base[:, count2] > 0)):
         ins[:, word] += present * shift  # every layer has its own slots

@@ -112,6 +112,9 @@ DUMMIES = {
     "head_w": ((2 * 96, H), torch.bfloat16),
     "head_b": ((96,), torch.float32),
     "head_v": ((128, 96), torch.float32),
+    "head_aw": ((2 * 32, H), torch.bfloat16),
+    "head_ab": ((32,), torch.float32),
+    "head_a": ((128, 32), torch.float32),
     "din_vidx": ((128, 24), torch.int32),
     "din_lidx": ((128, 24), torch.int32),
     "din_latents": ((1, 96), torch.float32),
@@ -119,6 +122,13 @@ DUMMIES = {
     "din_conv": ((24, 25), torch.float32),
     "din_proj": ((2048, 25), torch.float32),
     "din_reg": ((5, 2048), torch.float32),
+    "step_lat": ((128, 96), torch.float32),
+    "step_text": ((1, H), torch.bfloat16),
+    "step_src": ((128,), torch.int32),
+    "step_w": ((2 * H, 96), torch.bfloat16),
+    "step_b": ((H,), torch.float32),
+    "step_aw": ((2 * H, 32), torch.bfloat16),
+    "step_ab": ((H,), torch.float32),
 }
 
 
@@ -203,6 +213,9 @@ class H3Globals(BaseGlobals):
     head_w: Tensor | None = None
     head_b: Tensor | None = None
     head_v: Tensor | None = None
+    head_aw: Tensor | None = None
+    head_ab: Tensor | None = None
+    head_a: Tensor | None = None
     din_vidx: Tensor | None = None
     din_lidx: Tensor | None = None
     din_latents: Tensor | None = None
@@ -210,6 +223,13 @@ class H3Globals(BaseGlobals):
     din_conv: Tensor | None = None
     din_proj: Tensor | None = None
     din_reg: Tensor | None = None
+    step_lat: Tensor | None = None
+    step_text: Tensor | None = None
+    step_src: Tensor | None = None
+    step_w: Tensor | None = None
+    step_b: Tensor | None = None
+    step_aw: Tensor | None = None
+    step_ab: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -228,10 +248,11 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
-    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.serialize_and_pad turns them into words 10-15
     signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
     wait2 = None   # a second slot to wait on, or None
+    step = 0       # denoising step whose tables it reads (word 9's high half); dit_block._patch_layer sets the blocks' own
 
     @classmethod
     def opcode(cls) -> int:
@@ -548,6 +569,7 @@ class DecRowquant(Instruction):
     source: int  # s.instruction()[3]: DEC_X_NORM1, DEC_O, DEC_X_NORM2 or DEC_H
     block: int   # s.instruction()[4]: picks the norm weights
     eps: int     # s.instruction()[5]: norm eps as float32 bits
+    x_row0: int = 0  # s.instruction()[6]: dec_x row of the wave's row 0 (decoder.decoder_rows' waves); other buffers hold the wave
 
     @classmethod
     def opcode(cls) -> int:
@@ -575,6 +597,7 @@ class DecGemm(Instruction):
     block: int   # s.instruction()[4]
     eps: int     # s.instruction()[5]: qk norm eps as float32 bits
     buffer: int  # s.instruction()[6]: which of the two q, k, v buffers
+    x_row0: int = 0  # s.instruction()[7]: dec_x row of the wave's row 0, as DecRowquant's
 
     @classmethod
     def opcode(cls) -> int:
@@ -621,6 +644,7 @@ class DitHead(Instruction):
     eps: int       # s.instruction()[2]: norm_out eps as float32 bits
     twice: int = 0  # s.instruction()[3]: 1 = RMSNorm rounds to bf16 before its weight too (torch's composite rms_norm)
     promote: int = 1  # s.instruction()[4]: 1 = x * (1 + scale) + shift in fp32 (the table is fp16 or fp32), 0 = in bf16
+    audio: int = 0    # s.instruction()[5]: 1 = the tile has audio rows, so audio_proj_out into head_a too
 
     @classmethod
     def opcode(cls) -> int:
@@ -638,3 +662,26 @@ class DecInput(Instruction):
     @classmethod
     def opcode(cls) -> int:
         return OPCODE_DEC_INPUT
+
+
+OPCODE_DIT_STEP = 19  # must match megakernel/src/h3.cuh
+
+
+# DitStepOp in ops/dit_step.cuh: the start of denoising step `step` on 128 compact rows. For step > 0 the scheduler
+# update of their latents from step - 1's head_v / head_a (FastVideo's MiniMaxH3Scheduler.step, fp32, no FMA):
+# denoised = x + s * v, x = ratio * x + (1 - ratio) * denoised; then x = bf16(proj_in(latents)) on video rows,
+# bf16(audio_proj_in(latents)) on audio rows, the text rows put back, zeros on pad rows
+@dataclass
+class DitStep(Instruction):
+    row_tile: int     # s.instruction()[1]
+    s_v: int = 0      # s.instruction()[2]: video 1 - t as float32 bits
+    ratio_v: int = 0  # s.instruction()[3]: video sigma_next / sigma
+    rest_v: int = 0   # s.instruction()[4]: video 1 - ratio
+    s_a: int = 0      # s.instruction()[5]: audio 1 - t
+    ratio_a: int = 0  # s.instruction()[6]: audio sigma_next / sigma
+    rest_a: int = 0   # s.instruction()[7]: audio 1 - ratio
+    audio: int = 0    # s.instruction()[8]: 1 = the tile has audio rows
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DIT_STEP

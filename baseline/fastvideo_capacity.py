@@ -75,11 +75,11 @@ def main():
                         help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
                              "mlp_one_launch (mlp_swap.py), fastvideo, fused, megakernel (vae_swap.py) "
                              "or fastvideo, megakernel (dit_swap.py)")
-    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "full", "one"), default="mlp",
+    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "full", "one", "final"), default="mlp",
                         help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py), "
                              "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py), full: both "
                              "(full_swap.py), one: full_swap's arms and one_launch, the last step's DiT blocks and the "
-                             "video decoder in one launch (one_launch.py)")
+                             "video decoder in one launch (one_launch.py), final: all 8 launches and video decoder")
     parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
     parser.add_argument("--empty-cache", action="store_true",
                         help="release PyTorch's cached memory before each request, so each peak is that request's own")
@@ -87,7 +87,23 @@ def main():
     parser.add_argument("--profile-block", action="store_true",
                         help="dit_swap.py: block 0 of the second step inside cudaProfilerStart/Stop, and the megakernel's "
                              "per-SM timings of it")
+    parser.add_argument("--timeline", action="store_true",
+                        help="final_mk.py: record every instruction's timings in arm final's launch, to final_timeline.pt")
+    parser.add_argument("--timing-width", type=int, default=48, choices=(16, 48),
+                        help="timing slots the megakernel stores per instruction: 48 for the bubble charts, 16 for a "
+                             "whole launch's timeline (--timeline) where 48 would not fit")
+    parser.add_argument("--dit-mode", default="sim", choices=("sim", "rr"),
+                        help="dit_swap.py: SM queues by simulated finish times (sim) or round robin (rr)")
+    parser.add_argument("--dec-waves", type=int, default=2,
+                        help="final_mk.py: the video decoder runs on this many waves of tiles, reusing one wave's buffers")
     args = parser.parse_args()
+    os.environ["H3MK_DEC_WAVES"] = str(args.dec_waves)
+    os.environ["H3MK_TIMING_STORE_WIDTH"] = str(args.timing_width)
+    os.environ["H3MK_DIT_MODE"] = args.dit_mode
+    if args.swap == "final" and args.arms and "fastvideo" not in args.arms:
+        os.environ["H3MK_FINAL_ONLY"] = "1"  # final_mk.py frees FastVideo's FC1 weights after the warmup
+    if args.timeline:
+        os.environ["H3MK_FINAL_TIMELINE"] = "1"
     if args.no_checks:
         os.environ["H3MK_VAE_CHECK"] = "0"
     if args.profile_block:
@@ -145,6 +161,10 @@ def main():
         import one_launch
 
         swap = one_launch.OneLaunch()
+    elif args.arms and args.swap == "final":
+        import final_mk
+
+        swap = final_mk.FinalMk()
     elif args.arms and args.swap == "dit":
         import dit_swap
 

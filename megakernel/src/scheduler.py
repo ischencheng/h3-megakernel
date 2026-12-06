@@ -4,6 +4,8 @@ Ported from Hazy Research's Megakernels (megakernels/scheduler.py, MIT).
 Only the imports and the model type hints changed.
 """
 
+import os
+
 import heapq
 from dataclasses import dataclass, field, replace
 
@@ -15,12 +17,12 @@ from instructions import (
     NoOp,
 )
 
-WAIT2_SLOT_WORD = 25  # words 25-26: a second slot to wait on and its count, 0 for none; must match h3.cuh
-SIGNAL_SLOT2_WORD = 27  # a second signal slot, 0 for none; must match h3.cuh
-LAYER_WORD = 28  # 0 here, set by dit_block.build_layers
-SIGNAL_SLOT_WORD = 29  # words 29-31 hold signal slot, wait slot, wait count; must match h3.cuh
-INTS_PER_INSTRUCTION = 32 # change this if want to use less memory per instruction, needs to match config.cuh
-TIMING_SLOTS = 128 # timing output for measuring performance
+LAYER_STEP_WORD = 9  # step << 16 | DiT block: an instruction's step, its block set by dit_block.build_layers; words 0-8 are the op's
+WAIT2_SLOT_WORD = 10  # words 10-11: a second slot to wait on and its count, 0 for none; must match h3.cuh
+SIGNAL_SLOT2_WORD = 12  # a second signal slot, 0 for none; must match h3.cuh
+SIGNAL_SLOT_WORD = 13  # words 13-15 hold signal slot, wait slot, wait count; must match h3.cuh
+INTS_PER_INSTRUCTION = 16 # must match config.cuh
+TIMING_SLOTS = int(os.environ.get("H3MK_TIMING_STORE_WIDTH", "48"))  # timing slots stored per instruction; config.cuh's TIMING_STORE_WIDTH, set by build.py
 
 
 @dataclass
@@ -387,18 +389,18 @@ def signal_names(ins: Instruction) -> list:
     if ins.signal is None:
         return []
     names = ins.signal if isinstance(ins.signal, list) else [ins.signal]
-    assert len(names) <= 2, f"{ins} signals {len(names)} slots, words 29 and 27 hold two"
+    assert len(names) <= 2, f"{ins} signals {len(names)} slots, words 13 and 12 hold two"
     return names
 
 
 def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
-    num_padding = WAIT2_SLOT_WORD - len(serialized)
-    assert num_padding >= 0, f"{instruction} needs {len(serialized)} words, {WAIT2_SLOT_WORD} are free"
+    num_padding = LAYER_STEP_WORD - len(serialized)
+    assert num_padding >= 0, f"{instruction} needs {len(serialized)} words, {LAYER_STEP_WORD} are free"
     names = signal_names(instruction) + [None, None]
     wait2 = [slots.get(instruction.wait2, 0), counts.get(instruction.wait2, 0)]
     barrier_words = [slots.get(names[0], 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
-    return serialized + [0] * num_padding + wait2 + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
+    return serialized + [0] * num_padding + [instruction.step << 16] + wait2 + [slots.get(names[1], 0)] + barrier_words
 
 
 def tensorize_instructions(
@@ -415,7 +417,7 @@ def tensorize_instructions(
 
     flattened = []
     for queue in instruction_queues:
-        flattened.extend(serialize_and_pad(instruction, slots, counts) for instruction in queue) # turns it into fixed width 32 ints
+        flattened.extend(serialize_and_pad(instruction, slots, counts) for instruction in queue) # fixed width rows
 
     device = globs.device
 
@@ -435,10 +437,16 @@ def tensorize_instructions(
 
 
 def set_queues(g, per_sm: list[torch.Tensor], nslots: int, timings: bool = True):
-    """g.instructions from each SM's [n, 32] rows, padded with NoOps; g.sm_rows keeps the rows for appending"""
-    longest = max(t.shape[0] for t in per_sm)
-    g.sm_rows = per_sm
-    g.instructions = torch.stack([torch.cat([t, t.new_zeros(longest - t.shape[0], t.shape[1])]) for t in per_sm])
-    g.timings = torch.zeros(g.instructions.shape[0], longest if timings else 1, TIMING_SLOTS, dtype=torch.int32,
-                            device=g.instructions.device)  # 1 row: record nothing past the first instruction
-    g.barriers = torch.zeros(nslots + 1, dtype=torch.int32, device=g.instructions.device)
+    """g.instructions from each SM's [n, 16] rows, padded with NoOps (0); g.sm_lens keeps each SM's count for appending"""
+    ins = per_sm[0].new_zeros(len(per_sm), max(t.shape[0] for t in per_sm), per_sm[0].shape[1])
+    for s, t in enumerate(per_sm):
+        ins[s, :t.shape[0]] = t
+    set_instructions(g, ins, [t.shape[0] for t in per_sm], nslots, timings)
+
+
+def set_instructions(g, ins: torch.Tensor, lens: list[int], nslots: int, timings: bool = True):
+    """g.instructions = ins [sms, longest, 16], SM s's first lens[s] rows real and the rest NoOps (0)"""
+    g.instructions, g.sm_lens = ins, list(lens)
+    g.timings = torch.zeros(ins.shape[0], ins.shape[1] if timings else 1, TIMING_SLOTS, dtype=torch.int32,
+                            device=ins.device)  # 1 row: record nothing past the first instruction
+    g.barriers = torch.zeros(nslots + 1, dtype=torch.int32, device=ins.device)

@@ -164,7 +164,7 @@ struct DecRowquantOp : megakernel::NoOp<config> {
     template <typename globals>
     __device__ static inline int end_row(const globals &g, const int *ins) {
         const int src = ins[3];
-        const int total = src == O ? g.dec_o.batch() * g.dec_o.depth() : src == H ? g.dec_h.rows() : g.dec_x.rows();
+        const int total = src == O ? g.dec_o.batch() * g.dec_o.depth() : src == H ? g.dec_h.rows() : g.dec_a.rows(); // the wave's rows
         return min(ins[1] + ins[2], total);
     }
     template <typename globals>
@@ -198,7 +198,7 @@ struct DecRowquantOp : megakernel::NoOp<config> {
             const int src = ins[3], n = units(g, ins), end = end_row(g, ins), u_rows = unit_rows(src), bytes = row_bytes(src);
             const uint8_t *base = src == H ? reinterpret_cast<const uint8_t *>(g.dec_h.raw_ptr)
                                 : src == O ? reinterpret_cast<const uint8_t *>(g.dec_o.raw_ptr)
-                                           : reinterpret_cast<const uint8_t *>(g.dec_x.raw_ptr);
+                                           : reinterpret_cast<const uint8_t *>(g.dec_x.raw_ptr + (size_t)ins[6] * DEC_HIDDEN); // dec_x: the wave's rows from row ins[6]
             for (int u = n; u < PAGES; ++u) { // pages no unit uses
                 const int pid = s.pid(u);
                 s.wait_page_ready(pid);

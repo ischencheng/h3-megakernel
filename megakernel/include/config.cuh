@@ -11,11 +11,17 @@ struct default_config {
     // num bits required to represent num pipeline stages
     static constexpr int INSTRUCTION_PIPELINE_STAGES_BITS = 1;
 
-    static constexpr int INSTRUCTION_WIDTH = 32; // 128 bytes per instruction.
+    static constexpr int INSTRUCTION_WIDTH = 16; // 64 bytes per instruction.
     using instruction_t = int[INSTRUCTION_WIDTH];
 
     // Timing info
     static constexpr int TIMING_WIDTH = 128;
+#ifndef H3MK_TIMING_STORE_WIDTH
+#define H3MK_TIMING_STORE_WIDTH 48
+#endif
+    // slots that reach g.timings: 48 has what the bubble charts read (11-26 consumer warps, 45 inputs ready); 16 (build.py,
+    // H3MK_TIMING_STORE_WIDTH) keeps consumer warps 0 and 1 only, for a whole long launch's timeline
+    static constexpr int TIMING_STORE_WIDTH = H3MK_TIMING_STORE_WIDTH;
     using timing_t = int[TIMING_WIDTH];
 
     // How many semaphores are available for dynamic use?
@@ -63,7 +69,7 @@ struct default_config {
 template <typename config>
 using instruction_layout = kittens::gl<int, 1, -1, -1, config::INSTRUCTION_WIDTH>;
 template <typename config>
-using timing_layout = kittens::gl<int, 1, -1, -1, config::TIMING_WIDTH>;
+using timing_layout = kittens::gl<int, 1, -1, -1, config::TIMING_STORE_WIDTH>;
 
 template <typename config> void print_config() {
     std::cout << "---------------- CONFIG INFO ----------------" << std::endl;

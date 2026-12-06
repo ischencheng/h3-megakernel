@@ -123,8 +123,10 @@ struct NormModQuantOp : megakernel::NoOp<config> {
             const int t_bot = row_bot < S ? g.adaln_index.raw_ptr[row_bot] : 0;
             const int shift_off = s.instruction()[2], scale_off = s.instruction()[3]; // column offsets into a table row (norm1: base, base+H; norm2: base+3H, base+4H)
             const long long stride = g.adaln_table.cols();
-            const int layer = s.instruction()[LAYER_WORD];
-            const kittens::bf16 *table = g.adaln_table.raw_ptr + layer * g.adaln_table.rows() * stride; // this layer's table
+            const int layer = ins_layer(s.instruction());
+            const int blocks = g.norm_weight_vec.rows() / 2; // [2 * blocks, 5376]: the blocks of one step
+            const long long table_layer = (long long)ins_step(s.instruction()) * blocks + layer; // adaln_table is [steps * blocks, ...]
+            const kittens::bf16 *table = g.adaln_table.raw_ptr + table_layer * g.adaln_table.rows() * stride; // this step's and layer's table
             const kittens::bf16 *shift_top = table + t_top * stride + shift_off;
             const kittens::bf16 *scale_top = table + t_top * stride + scale_off;
             const kittens::bf16 *shift_bot = table + t_bot * stride + shift_off;
