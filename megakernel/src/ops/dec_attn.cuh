@@ -79,15 +79,85 @@ struct DecAttnOp : megakernel::NoOp<config> {
         hmma(d.data[2], d.data[3], ar, br[1], br[3]);
     }
 
-    // keys at or past limit get -inf; base tile element 2 i + e is column 8 (i / 2) + 2 t + e
-    __device__ static inline void mask_keys(kittens::rt_fl<WROWS, 16> &att, int limit) {
+    // keys at or past limit get -inf; base tile j's element i is row g + 8 (i % 2), column 16 j + 8 (i / 2) + 2 t + e,
+    // with g = lane / 4 and t = lane % 4
+    __device__ static inline void mask_keys(kittens::rt_fl<WROWS, KEYS> &att, int limit) {
         const int t = kittens::laneid() % 4;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int col = 8 * (i / 2) + 2 * t;
-            if (col >= limit) att.tiles[0][0].data[i].x = -INFINITY;
-            if (col + 1 >= limit) att.tiles[0][0].data[i].y = -INFINITY;
+        for (int j = 0; j < KEYS / 16; ++j)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int col = 16 * j + 8 * (i / 2) + 2 * t;
+                if (col >= limit) att.tiles[0][j].data[i].x = -INFINITY;
+                if (col + 1 >= limit) att.tiles[0][j].data[i].y = -INFINITY;
+            }
+    }
+
+    // att = q k^t for the page's keys; with FULL false, base tiles past limit stay zero and are masked later
+    template <bool FULL>
+    __device__ static inline void qk(kittens::rt_fl<WROWS, KEYS> &att, const kittens::rt_hf<WROWS, DEC_HEAD_DIM> &q,
+                                     const k16_t *kv, int limit) {
+        kittens::rt_hf<16, DEC_HEAD_DIM> k;
+        kittens::warp::zero(att);
+        #pragma unroll
+        for (int j = 0; j < KEYS / 16; ++j) {
+            if (!FULL && 16 * j >= limit) break;
+            kittens::warp::load(k, kv[j]);
+            #pragma unroll
+            for (int d = 0; d < DEC_HEAD_DIM / 16; ++d) mma_base(att.tiles[0][j], q.tiles[0][d], k.tiles[0][d]);
         }
+    }
+    // o += p v for the page's values
+    template <bool FULL>
+    __device__ static inline void pv(kittens::rt_fl<WROWS, DEC_HEAD_DIM> &o, const kittens::rt_hf<WROWS, KEYS> &p,
+                                     const k16_t *kv, int limit) {
+        kittens::rt_hf<16, DEC_HEAD_DIM, kittens::ducks::rt_layout::col> v;
+        #pragma unroll
+        for (int j = 0; j < KEYS / 16; ++j) {
+            if (!FULL && 16 * j >= limit) break;
+            kittens::warp::load(v, kv[KEYS / 16 + j]);
+            #pragma unroll
+            for (int d = 0; d < DEC_HEAD_DIM / 16; ++d) mma_base(o.tiles[0][d], p.tiles[0][j], v.tiles[0][d]);
+        }
+    }
+    // online softmax over a page: m is the running max of the raw scores of rows g and g + 8, l the thread's own part
+    // of their sums (the 4 threads of a row add theirs up at the end), and o is rescaled to the new max
+    __device__ static inline void softmax(kittens::rt_fl<WROWS, KEYS> &att, kittens::rt_hf<WROWS, KEYS> &p,
+                                          kittens::rt_fl<WROWS, DEC_HEAD_DIM> &o, float (&m)[2], float (&l)[2]) {
+        constexpr float scale = 0.125f * 1.44269504089f; // 1 / sqrt(64), in log2 units for exp2
+        float mx[2] = {m[0], m[1]};
+        #pragma unroll
+        for (int j = 0; j < KEYS / 16; ++j)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                mx[i % 2] = fmaxf(mx[i % 2], fmaxf(att.tiles[0][j].data[i].x, att.tiles[0][j].data[i].y));
+        float ms[2], alpha[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
+            ms[r] = mx[r] * scale;
+            alpha[r] = exp2f(fmaf(m[r], scale, -ms[r]));
+            m[r] = mx[r];
+            l[r] *= alpha[r];
+        }
+        #pragma unroll
+        for (int j = 0; j < KEYS / 16; ++j)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 &a = att.tiles[0][j].data[i];
+                a.x = exp2f(fmaf(a.x, scale, -ms[i % 2]));
+                a.y = exp2f(fmaf(a.y, scale, -ms[i % 2]));
+                l[i % 2] += a.x + a.y;
+            }
+        #pragma unroll
+        for (int d = 0; d < DEC_HEAD_DIM / 16; ++d)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o.tiles[0][d].data[i].x *= alpha[i % 2];
+                o.tiles[0][d].data[i].y *= alpha[i % 2];
+            }
+        kittens::warp::copy(p, att);
     }
 
     struct consumer {
@@ -95,57 +165,63 @@ struct DecAttnOp : megakernel::NoOp<config> {
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             const int *ins = s.instruction();
             const int warp = kittens::warpid(), tokens = g.dec_k.depth(), n = key_pages(g);
-            const float scale = 0.125f * 1.44269504089f; // 1 / sqrt(64), in log2 units for exp2
             const int qpid = s.pid(0);
             auto &qo = *reinterpret_cast<o_t *>(reinterpret_cast<char *>(s.pages[qpid].data) + warp * sizeof(o_t));
 
             kittens::rt_hf<WROWS, DEC_HEAD_DIM> q;
             kittens::rt_fl<WROWS, DEC_HEAD_DIM> o;
-            kittens::rt_fl<WROWS, 16> att;
-            kittens::rt_hf<WROWS, 16> p;
-            kittens::rt_hf<16, DEC_HEAD_DIM> k;
-            kittens::rt_hf<16, DEC_HEAD_DIM, kittens::ducks::rt_layout::col> v;
-            typename kittens::rt_fl<WROWS, 16>::col_vec row_max, last_max, row_sum;
+            kittens::rt_fl<WROWS, KEYS> att, next; // a page of keys at a time: one max, one rescale per 64 keys
+            kittens::rt_hf<WROWS, KEYS> p;
+            float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+
+            // k and v of page c, once landed
+            auto page = [&](int c) {
+                kittens::wait(s.semaphores()[1 + c % RING], (c / RING) & 1);
+                return reinterpret_cast<const k16_t *>(s.pages[s.pid(1 + c % RING)].data); // k in 0..3, v in 4..7
+            };
+            auto release = [&](int c) {
+                fence_reads_before_tma();
+                __syncwarp();
+                kittens::warp::arrive(s.semaphores()[1 + RING + c % RING]); // empty
+                if (c >= n - RING) s.warp_finish_page(s.pid(1 + c % RING), 1); // last keys in this page
+            };
 
             kittens::wait(s.semaphores()[0], 0);
             kittens::warp::load(q, qo);
-            kittens::warp::neg_infty(row_max);
-            kittens::warp::zero(row_sum);
             kittens::warp::zero(o);
-            for (int c = 0; c < n; ++c) {
-                const int slot = c % RING, pid = s.pid(1 + slot);
-                kittens::wait(s.semaphores()[1 + slot], (c / RING) & 1);
-                auto *kv = reinterpret_cast<k16_t *>(s.pages[pid].data); // k in 0..3, v in 4..7
-                #pragma unroll
-                for (int j = 0; j < KEYS / 16; ++j) {
-                    const int limit = tokens - c * KEYS - j * 16;
-                    if (limit <= 0) break;
-                    kittens::warp::load(k, kv[j]);
-                    kittens::warp::zero(att);
-                    #pragma unroll
-                    for (int d = 0; d < DEC_HEAD_DIM / 16; ++d) mma_base(att.tiles[0][0], q.tiles[0][d], k.tiles[0][d]); // q k^t
-                    kittens::warp::mul(att, att, scale);
-                    if (limit < 16) mask_keys(att, limit);
-                    kittens::warp::copy(last_max, row_max);
-                    kittens::warp::row_max(row_max, att, row_max);
-                    kittens::warp::sub_row(att, att, row_max);
-                    kittens::warp::exp2(att, att);
-                    kittens::warp::sub(last_max, last_max, row_max);
-                    kittens::warp::exp2(last_max, last_max);
-                    kittens::warp::mul(row_sum, row_sum, last_max);
-                    kittens::warp::row_sum(row_sum, att, row_sum);
-                    kittens::warp::mul_row(o, o, last_max);
-                    kittens::warp::copy(p, att);
-                    kittens::warp::load(v, kv[KEYS / 16 + j]);
-                    #pragma unroll
-                    for (int d = 0; d < DEC_HEAD_DIM / 16; ++d) mma_base(o.tiles[0][d], p.tiles[0][0], v.tiles[0][d]); // p v
-                }
-                fence_reads_before_tma();
-                __syncwarp();
-                kittens::warp::arrive(s.semaphores()[1 + RING + slot]); // empty
-                if (c >= n - RING) s.warp_finish_page(pid, 1); // last keys in this page
+            // q k^t of the next page is issued before the softmax of this one, so the tensor cores have work while
+            // the softmax runs; only the last page can be partial
+            const k16_t *kv = page(0);
+            if (n == 1) qk<false>(att, q, kv, tokens);
+            else qk<true>(att, q, kv, KEYS);
+            for (int c = 0; c + 1 < n; ++c) {
+                const k16_t *kv_next = page(c + 1);
+                if (c + 2 < n) qk<true>(next, q, kv_next, KEYS);
+                else qk<false>(next, q, kv_next, tokens - (c + 1) * KEYS);
+                softmax(att, p, o, m, l);
+                pv<true>(o, p, kv, KEYS);
+                release(c);
+                kittens::warp::copy(att, next);
+                kv = kv_next;
             }
-            kittens::warp::div_row(o, o, row_sum);
+            const int limit = tokens - (n - 1) * KEYS;
+            if (limit < KEYS) mask_keys(att, limit);
+            softmax(att, p, o, m, l);
+            pv<false>(o, p, kv, limit);
+            release(n - 1);
+
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                l[r] += __shfl_xor_sync(0xffffffff, l[r], 1);
+                l[r] += __shfl_xor_sync(0xffffffff, l[r], 2);
+            }
+            #pragma unroll
+            for (int d = 0; d < DEC_HEAD_DIM / 16; ++d)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o.tiles[0][d].data[i].x /= l[i % 2];
+                    o.tiles[0][d].data[i].y /= l[i % 2];
+                }
 
             // each warp writes its rows over its q rows, then tma drops the rows past the tile's tokens
             kittens::warp::store(qo, o);

@@ -33,18 +33,27 @@ image = (
 app = modal.App("dec_gemm_test")
 
 @app.function(image= image, gpu="RTX-PRO-6000", timeout= 1800)
-def test():
-    import subprocess, sys
-    r = subprocess.run([sys.executable, "/root/h3mk/megakernel/src/tests/dec_gemm.py"], capture_output=True, text=True)
+def test(ncu: str = "", nvcc: str = ""):
+    import os, subprocess, sys
+    os.environ["H3MK_NVCC_FLAGS"] = nvcc  # e.g. --nvcc=-Xptxas=-v
+    cmd = [sys.executable, "/root/h3mk/megakernel/src/tests/dec_gemm.py"]
+    if ncu:  # profile the launch of one linear, e.g. --ncu w1
+        os.environ["H3MK_NVCC_FLAGS"] += " -lineinfo"
+        cmd = ["ncu", "--set", "full", "--import-source", "yes", "--clock-control", "none", "-k", "regex:^mk", "-c", "1",
+               "-f", "-o", "/tmp/dec_gemm", *cmd, ncu]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     print(r.stdout)
     print(r.stderr, file=sys.stderr)
-    return r.stdout + r.stderr, r.returncode  # container files vanish, so send the output back
+    report = Path("/tmp/dec_gemm.ncu-rep").read_bytes() if os.path.exists("/tmp/dec_gemm.ncu-rep") else None
+    return r.stdout + r.stderr, r.returncode, report  # container files vanish, so send the output back
 
 @app.local_entrypoint()
-def main():
-    output, code = test.remote()
+def main(ncu: str = "", nvcc: str = ""):
+    output, code, report = test.remote(ncu, nvcc)
     results = ROOT / "megakernel" / "results"
     results.mkdir(exist_ok=True)
     out_file = results / f"dec_gemm_{datetime.now():%Y%m%d_%H%M%S}.txt"  # one file per run
     out_file.write_text(output)
+    if report:
+        out_file.with_suffix(".ncu-rep").write_bytes(report)  # open with Nsight Compute (ncu-ui)
     print(f"opcode 9 DEC_GEMM test {'complete' if code == 0 else 'FAILED'}, output in {out_file}")

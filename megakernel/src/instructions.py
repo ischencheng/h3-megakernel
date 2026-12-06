@@ -592,8 +592,8 @@ DEC_BLOCKS, DEC_W_ROWS = 26, 4 * 2048 + 2 * 8192
 @dataclass
 class DecGemm(Instruction):
     linear: int  # s.instruction()[1]: DEC_QKV, DEC_OUT, DEC_W1 or DEC_W2
-    m: int       # s.instruction()[2]: row tile
-    n: int       # s.instruction()[3]: column tile
+    m: int       # s.instruction()[2]: row tile of 256 rows
+    n: int       # s.instruction()[3]: column tile of 128 columns
     block: int   # s.instruction()[4]
     eps: int     # s.instruction()[5]: qk norm eps as float32 bits
     buffer: int  # s.instruction()[6]: which of the two q, k, v buffers
