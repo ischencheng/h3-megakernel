@@ -33,6 +33,15 @@ class Head:
     twice: int = 0       # 1 if torch's rms_norm here rounds to bf16 before the weight too (DitHead.twice)
     aw: torch.Tensor | None = None  # [32, 5376] fp32 audio_proj_out weight, None: no audio head
     ab: torch.Tensor | None = None  # [32] fp32 audio_proj_out bias
+    audio: torch.Tensor | None = None  # [rows] bool, tile order: the audio tokens, whose tiles also run audio_proj_out
+
+
+def head_instruction(head: Head):
+    """(g, c) -> DIT_HEAD of compact row tile c, with audio set on the tiles that hold audio tokens"""
+    def make(g, c):
+        audio = head.audio is not None and bool(head.audio[g.row_map.long()][128 * c:128 * (c + 1)].any())
+        return DitHead(c, f32_bits(head.eps), head.twice, int(head.scale.dtype != torch.bfloat16), int(audio))
+    return make
 
 
 @dataclass
@@ -135,18 +144,20 @@ def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
     w_hi = w.bfloat16()
     g.head_w = torch.cat([w_hi, (w - w_hi.float()).bfloat16()]).contiguous()
     g.head_b = head.b.detach().float().clone()
-    g.head_v = torch.zeros(rows, PATCH, device=dev)
+    steps = g.num_layers // (g.norm_weight_vec.shape[0] // 2)
+    g.head_v = torch.zeros(steps * rows, PATCH, device=dev)  # every step's velocity, step s at rows s * rows ...
     if head.aw is not None:  # audio_proj_out split the same way, for the tiles with audio rows
         aw = head.aw.detach().float()
         aw_hi = aw.bfloat16()
         g.head_aw = torch.cat([aw_hi, (aw - aw_hi.float()).bfloat16()]).contiguous()
         g.head_ab = head.ab.detach().float().clone()
-    g.head_a = torch.zeros(rows, AUDIO, device=dev)
+    g.head_a = torch.zeros(steps * rows, AUDIO, device=dev)
     # the latent row index (token n, element k) -> compact row of token n, element k
     lidx = vidx.clamp(min=0)
     token, elem = lidx // PATCH, lidx % PATCH
     g.din_lidx = lidx.to(torch.int32).contiguous()
-    g.din_vidx = torch.where(vidx < 0, vidx, din.video_rows.to(dev)[token.long()] * PATCH + elem).to(torch.int32).contiguous()
+    last = (steps - 1) * rows * PATCH  # DEC_INPUT reads the last step's velocity
+    g.din_vidx = torch.where(vidx < 0, vidx, last + din.video_rows.to(dev)[token.long()] * PATCH + elem).to(torch.int32).contiguous()
     g.din_latents = din.latents.detach().float().contiguous()
     g.din_params = torch.cat([torch.tensor([din.step], device=dev), din.mean.detach(), din.std.detach()]).float()
     g.din_conv = torch.cat([din.conv_w, din.conv_b[:, None]], 1).float().contiguous()
@@ -155,10 +166,10 @@ def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
 
 
 def build_pipeline(models: list[DitBlockModel], head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
-                   dec_blocks: int, mode: str = "sim", rq_rows: int = 128, timings: bool = True, vae=None):
+                   dec_blocks: int, mode: str = "sim", rq_rows: int = 128, timings: bool = True, vae=None, steps: int = 1):
     """one launch of the DiT blocks, DIT_HEAD, DEC_INPUT and dec_blocks decoder blocks; dec_weights: the decoder's
     weight globals and rope tables for all its rows, dec_eps: (norm eps, qk eps) per block"""
-    g = build_layers(models, timings=timings, mode=mode)
+    g = build_layers(models, timings=timings, mode=mode, steps=steps, head=head_instruction(head))
     return append_decoder(g, head, din, dec_weights, dec_eps, dec_blocks, mode, rq_rows, timings, vae)
 
 
@@ -185,7 +196,7 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
     ctiles = g.x.shape[0] // 128
     before = []
     for c in range(ctiles):
-        ins = DitHead(c, f32_bits(head.eps), head.twice, int(head.scale.dtype != torch.bfloat16))
+        ins = head_instruction(head)(g, c)
         ins.wait, ins.signal = ("prev_fc2", c), ("head_all",)
         ins.step = g.num_layers // (g.norm_weight_vec.shape[0] // 2) - 1  # the last step's head table
         before.append(ins)
@@ -194,7 +205,7 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
         ins.wait, ins.signal = ("head_all",), ("din", m)
         before.append(ins)
     nslots, L = g.layer_nslots, g.num_layers
-    base = L * nslots  # the blocks' slots come first
+    base = g.slot_end  # the blocks' and heads' slots come first
     ext = {("prev_fc2", c): ((L - 1) * nslots + g.layer_slots[("fc2", c)], g.layer_counts[("fc2", c)]) for c in range(ctiles)}
     end, ready = None, None
     if mode != "rr":

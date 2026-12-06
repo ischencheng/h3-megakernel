@@ -103,6 +103,7 @@ struct DitHeadOp : megakernel::NoOp<config> {
             const int warp_row0 = s.instruction()[1] * 128 + 16 * (w / 4 + (w % 4) * 2); // group::load's rows of warp w
             const int row_top = warp_row0 + lane / 4, row_bot = row_top + 8;
             const int S = g.x.rows();
+            const long long out_row0 = (long long)s.instruction()[STEP_WORD] * S; // head_v and head_a are [steps * S, ...]
             const long long stride = g.head_table.cols(); // [shift 5376 | 1 + scale 5376], fp32
             const int steps = g.adaln_table.depth() / (g.norm_weight_vec.rows() / 2); // adaln_table is [steps * blocks, ...]
             const float *step_table = g.head_table.raw_ptr + (long long)s.instruction()[STEP_WORD] * (g.head_table.rows() / steps) * stride; // head_table is [steps * timesteps, ...]
@@ -178,7 +179,7 @@ struct DitHeadOp : megakernel::NoOp<config> {
                         const int c = 32 * p + 16 * j + 2 * (lane % 4) + (k >= 2 ? 8 : 0);
                         if (row >= S) continue;
                         const float2 v = acc[p].tiles[0][j].data[k];
-                        *reinterpret_cast<float2 *>(g.head_v.raw_ptr + (long long)row * OUT + c) =
+                        *reinterpret_cast<float2 *>(g.head_v.raw_ptr + (out_row0 + row) * OUT + c) =
                             make_float2(v.x + g.head_b.raw_ptr[c], v.y + g.head_b.raw_ptr[c + 1]);
                     }
                 }
@@ -192,7 +193,7 @@ struct DitHeadOp : megakernel::NoOp<config> {
                         const int c = 16 * j + 2 * (lane % 4) + (k >= 2 ? 8 : 0);
                         if (row >= S) continue;
                         const float2 v = acc_a.tiles[0][j].data[k];
-                        *reinterpret_cast<float2 *>(g.head_a.raw_ptr + (long long)row * AUDIO_OUT + c) =
+                        *reinterpret_cast<float2 *>(g.head_a.raw_ptr + (out_row0 + row) * AUDIO_OUT + c) =
                             make_float2(v.x + g.head_ab.raw_ptr[c], v.y + g.head_ab.raw_ptr[c + 1]);
                     }
                 }
