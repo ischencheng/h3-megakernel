@@ -9,7 +9,7 @@ import torch
 
 from decoder import dec_cost, decoder_rows
 from dit_block import DitBlockModel, build_layers
-from instructions import DecInput, DitHead
+from instructions import DecInput, DitHead, DitStep
 from scheduler import set_queues
 
 H, C, PATCH, AUDIO, DEC_H = 5376, 24, 96, 32, 2048
@@ -159,6 +159,46 @@ def embed_reference(lat, text, src, w, b, aw, ab) -> torch.Tensor:
     return x
 
 
+def step_instruction(scalars: list, audio: torch.Tensor | None = None):
+    """(g, step, c) -> DIT_STEP of compact row tile c; scalars[step]: step_scalars(...) of video then audio (6 ints)
+    for the update into that step (step 0's are not read); audio as Head.audio, so the same tiles as the heads"""
+    def make(g, st, c):
+        flag = audio is not None and bool(audio[g.row_map.long()][128 * c:128 * (c + 1)].any())
+        return DitStep(c, *scalars[st], int(flag))
+    return make
+
+
+def set_step_inputs(g, lat_v, lat_a, video_rows, audio_rows, text, text_rows, w, b, aw, ab):
+    """DIT_STEP's globals: the starting latents lat_v [n_video, 96] and lat_a [n_audio, 32] fp32 on their compact
+    rows video_rows and audio_rows, the _refined_text rows text [n_text, 5376] on text_rows, and proj_in and
+    audio_proj_in: w [5376, 96], aw [5376, 32] fp32 weights, b, ab biases"""
+    dev, R = g.x.device, g.x.shape[0]
+    g.step_lat = torch.zeros(R, PATCH, device=dev)
+    g.step_lat[video_rows.long()] = lat_v.float()
+    g.step_lat[audio_rows.long(), :AUDIO] = lat_a.float()
+    src = torch.full((R,), -1, dtype=torch.int32, device=dev)  # pad
+    src[video_rows.long()], src[audio_rows.long()] = -2, -3
+    src[text_rows.long()] = torch.arange(text_rows.numel(), dtype=torch.int32, device=dev)
+    g.step_src = src
+    g.step_text = text.to(torch.bfloat16).contiguous()
+
+    def split(m):  # fp32 as bf16 high halves, then low halves
+        m = m.detach().float()
+        hi = m.bfloat16()
+        return torch.cat([hi, (m - hi.float()).bfloat16()]).contiguous()
+    g.step_w, g.step_aw = split(w), split(aw)
+    g.step_b, g.step_ab = b.detach().float().contiguous(), ab.detach().float().contiguous()
+
+
+def decoder_reads_step_latents(g):
+    """after append_decoder and set_step_inputs: DEC_INPUT takes the last step's latents from step_lat, by compact
+    row, as head_v (din_vidx without its step offset)"""
+    steps = g.num_layers // (g.norm_weight_vec.shape[0] // 2)
+    last = (steps - 1) * g.x.shape[0] * PATCH
+    g.din_lidx = torch.where(g.din_vidx >= 0, g.din_vidx - last, g.din_lidx).to(torch.int32).contiguous()
+    g.din_latents = g.step_lat
+
+
 def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
     """DIT_HEAD's and DEC_INPUT's globals; head.index is in tile order, the head runs on compact rows"""
     dev = g.x.device
@@ -194,10 +234,11 @@ def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
 
 
 def build_pipeline(models: list[DitBlockModel], head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
-                   dec_blocks: int, mode: str = "sim", rq_rows: int = 128, timings: bool = True, vae=None, steps: int = 1):
+                   dec_blocks: int, mode: str = "sim", rq_rows: int = 128, timings: bool = True, vae=None, steps: int = 1,
+                   step=None):
     """one launch of the DiT blocks, DIT_HEAD, DEC_INPUT and dec_blocks decoder blocks; dec_weights: the decoder's
     weight globals and rope tables for all its rows, dec_eps: (norm eps, qk eps) per block"""
-    g = build_layers(models, timings=timings, mode=mode, steps=steps, head=head_instruction(head))
+    g = build_layers(models, timings=timings, mode=mode, steps=steps, head=head_instruction(head), step=step)
     return append_decoder(g, head, din, dec_weights, dec_eps, dec_blocks, mode, rq_rows, timings, vae)
 
 

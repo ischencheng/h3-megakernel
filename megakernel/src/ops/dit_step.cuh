@@ -187,7 +187,8 @@ struct DitStepOp : megakernel::NoOp<config> {
                     }
                 }
                 if (n > 0) kittens::wait(s.semaphores()[OUT_EMPTY], (n - 1) & 1); // the store read the chunk before
-                kittens::warp::store(kittens::st_subtile<out_t, 16, 64>(out, {w, 0}), o);
+                kittens::st_subtile<out_t, 16, 64> rows_w(out, {w, 0}); // store takes the tile by non-const reference
+                kittens::warp::store(rows_w, o);
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); // visible to the TMA store
                 __syncwarp();
                 kittens::warp::arrive(s.semaphores()[OUT_FULL]);
