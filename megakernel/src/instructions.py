@@ -248,11 +248,11 @@ class H3Globals(BaseGlobals):
 
 @dataclass
 class Instruction:
-    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.tensorize_instructions turns them into words 27-31
+    # names of barrier slots, e.g. ins.signal = ("qkv", row); scheduler.serialize_and_pad turns them into words 10-15
     signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
     wait2 = None   # a second slot to wait on, or None
-    step = 0       # denoising step whose tables it reads (word 24); dit_block._patch_layer sets the blocks' own
+    step = 0       # denoising step whose tables it reads (word 9's high half); dit_block._patch_layer sets the blocks' own
 
     @classmethod
     def opcode(cls) -> int:

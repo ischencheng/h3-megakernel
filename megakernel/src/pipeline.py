@@ -10,7 +10,7 @@ import torch
 from decoder import dec_cost, decoder_rows
 from dit_block import DitBlockModel, build_layers
 from instructions import DecInput, DitHead, DitStep
-from scheduler import set_queues
+from scheduler import set_instructions
 
 H, C, PATCH, AUDIO, DEC_H = 5376, 24, 96, 32, 2048
 HEAD_COST, INPUT_COST = 0.3, 0.05  # ms per DIT_HEAD and DEC_INPUT instruction, for simulate_assign
@@ -243,11 +243,12 @@ def build_pipeline(models: list[DitBlockModel], head: Head, din: DecoderInput, d
 
 
 def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps, dec_blocks: int, mode: str = "sim",
-                   rq_rows: int = 128, timings: bool = True, vae=None, decode_clip=None):
-    """build_layers' launch g with DIT_HEAD, DEC_INPUT and the decoder blocks after its blocks; g.dit_instructions
-    keeps the blocks-only launch, for the steps before"""
+                   rq_rows: int = 128, timings: bool = True, vae=None, decode_clip=None, keep_blocks: bool = True):
+    """build_layers' launch g with DIT_HEAD, DEC_INPUT and the decoder blocks after its blocks; with keep_blocks,
+    g.dit_instructions keeps the blocks-only launch, for the steps before (one_launch.py)"""
     dev = g.x.device
-    g.dit_instructions = g.instructions
+    if keep_blocks:
+        g.dit_instructions = g.instructions
     vidx, tiles, tokens = decoder_index_maps(din.latent_shape, vae, decode_clip)
     vidx = vidx.to(dev)
     set_head_and_input(g, head, din, vidx)
@@ -285,6 +286,15 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
     tail_rows, ntail = decoder_rows(g, tiles, tokens, dec_blocks, *dec_eps, rq_rows=rq_rows, before=before,
                                     first_wait=lambda m: ("din", m), mode=mode, cost=cost, start=end, slot_ready=ready,
                                     slot_base=base, ext_slots=ext)
-    set_queues(g, [torch.cat([a, b]) for a, b in zip(g.sm_rows, tail_rows)], base + ntail, timings)
+    # one new table: each SM's block rows, then its decoder rows; the old table is freed unless kept
+    old, lens = g.instructions, g.sm_lens
+    new_lens = [a + t.shape[0] for a, t in zip(lens, tail_rows)]
+    table = old.new_zeros(old.shape[0], max(new_lens), old.shape[2])
+    for s, (a, t) in enumerate(zip(lens, tail_rows)):
+        table[s, :a] = old[s, :a]
+        table[s, a:a + t.shape[0]] = t
+    del old
+    g.instructions = None
+    set_instructions(g, table, new_lens, base + ntail, timings)
     g.dec_tiles, g.dec_tokens = tiles, tokens
     return g

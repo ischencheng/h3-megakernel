@@ -81,7 +81,7 @@ struct DitStepOp : megakernel::NoOp<config> {
         static __device__ void run(const globals &g, megakernel::state<config> &s) {
             consumers_wait_for_producers(g, s); // the step before's head of these rows
             const int lane = kittens::laneid(), w = kittens::warpid();
-            const int row_tile = s.instruction()[1], step = s.instruction()[STEP_WORD], audio = s.instruction()[8];
+            const int row_tile = s.instruction()[1], step = ins_step(s.instruction()), audio = s.instruction()[8];
             const int R = g.x.rows();
             const int prev_tile = ((step - 1) * R + row_tile * 128) / 16 + w; // the step before's rows in head_v, head_a
             const int lat_tile = row_tile * 8 + w; // warp w: rows 16w..16w+15 of the tile, in 16-row units

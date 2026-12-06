@@ -7,7 +7,8 @@ import torch
 
 from instructions import (DEC_H, DEC_O, DEC_OUT, DEC_QKV, DEC_W1, DEC_W2, DEC_X_NORM1, DEC_X_NORM2, DecAttn, DecGemm,
                           DecRowquant, NoOp)
-from scheduler import DAG_Node, Schedule, serialize_and_pad, signal_names, simulate_assign
+from scheduler import (INTS_PER_INSTRUCTION, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, WAIT2_SLOT_WORD, DAG_Node, Schedule,
+                       serialize_and_pad, signal_names, simulate_assign)
 
 ROWS_PER_OP, QROWS, H, F = 128, 128, 2048, 8192
 
@@ -147,7 +148,7 @@ def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=ROWS_PE
     for name, (i, n) in (ext_slots or {}).items():
         slots[name], counts[name] = i, n
     dev = globs.device
-    ser = lambda q: torch.tensor([serialize_and_pad(i, slots, counts) for i in q] or [[0] * 32], dtype=torch.int32,
+    ser = lambda q: torch.tensor([serialize_and_pad(i, slots, counts) for i in q] or [[0] * INTS_PER_INSTRUCTION], dtype=torch.int32,
                                  device=dev)[:len(q)]
     rows0, rows1 = [ser(q) for q in q0], [ser(q) for q in q1]
     per_sm = []
@@ -163,7 +164,9 @@ def _patch_block(rows, b, nb, norm_eps, qk_eps):
     """block 1's rows for block b: its slots (and block b - 1's w2), weights, eps and q, k, v buffer"""
     out = rows.clone()
     shift = (b - 1) * nb
-    for word, present in ((29, rows[:, 29] > 0), (27, rows[:, 27] > 0), (30, rows[:, 31] > 0), (25, rows[:, 26] > 0)):
+    sig, sig2, wait, wait2 = SIGNAL_SLOT_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD + 1, WAIT2_SLOT_WORD
+    for word, present in ((sig, rows[:, sig] > 0), (sig2, rows[:, sig2] > 0), (wait, rows[:, wait + 1] > 0),
+                          (wait2, rows[:, wait2 + 1] > 0)):
         out[:, word] += present * shift
     rq, gemm, attn = rows[:, 0] == DecRowquant.opcode(), rows[:, 0] == DecGemm.opcode(), rows[:, 0] == DecAttn.opcode()
     out[rq, 4] = b

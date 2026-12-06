@@ -236,14 +236,17 @@ __device__ inline void fence_reads_before_tma() {
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words
 
-#define STEP_WORD 24 // which denoising step's AdaLN and head tables to use
-#define WAIT2_SLOT_WORD 25 // a second slot to wait on, e.g. the layer before's last readers of a buffer
-#define WAIT2_COUNT_WORD 26 // 0 = no second wait
-#define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
-#define LAYER_WORD 28 // which DiT block's weights and AdaLN table to use
-#define SIGNAL_SLOT_WORD 29 // 0 = nobody waits on this instruction
-#define WAIT_SLOT_WORD 30
-#define WAIT_COUNT_WORD 31 // 0 = no wait
+// words 0-8 are the op's own; 16 words, 64 bytes, per instruction (config.cuh)
+#define LAYER_STEP_WORD 9 // denoising step << 16 | DiT block: which block's weights, which step's tables
+#define WAIT2_SLOT_WORD 10 // a second slot to wait on, e.g. the layer before's last readers of a buffer
+#define WAIT2_COUNT_WORD 11 // 0 = no second wait
+#define SIGNAL_SLOT2_WORD 12 // a second slot to increment, for output that two waiters' slots cover; 0 = none
+#define SIGNAL_SLOT_WORD 13 // 0 = nobody waits on this instruction
+#define WAIT_SLOT_WORD 14
+#define WAIT_COUNT_WORD 15 // 0 = no wait
+
+__device__ inline int ins_layer(const int *ins) { return ins[LAYER_STEP_WORD] & 0xffff; } // the DiT block
+__device__ inline int ins_step(const int *ins) { return ins[LAYER_STEP_WORD] >> 16; } // the denoising step
 
 // spin until barrier slot `slot` reaches `count`, one thread
 template <typename globals>

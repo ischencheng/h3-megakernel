@@ -17,8 +17,10 @@ from instructions import (
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import (
-    LAYER_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, STEP_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node, ScheduleBuilder,
-    assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_queues, simulate_assign,
+    INTS_PER_INSTRUCTION, LAYER_STEP_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node,
+    ScheduleBuilder,
+    assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_instructions, set_queues,
+    simulate_assign,
     tensorize_instructions,
 )
 
@@ -352,7 +354,7 @@ def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True
 
 def _serialize(queues, slots: dict, counts: dict, device) -> list[torch.Tensor]:
     """each SM's queue as an [n, 32] int32 tensor, not padded"""
-    return [torch.tensor([serialize_and_pad(ins, slots, counts) for ins in q] or [[0] * 32], dtype=torch.int32,
+    return [torch.tensor([serialize_and_pad(ins, slots, counts) for ins in q] or [[0] * INTS_PER_INSTRUCTION], dtype=torch.int32,
                          device=device)[:len(q)] for q in queues]
 
 
@@ -380,16 +382,14 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
     rows0, rows1 = _serialize(q0, slots, counts, dev), _serialize(q1, slots, counts, dev)
 
     first_rows, later_rows = torch.cat(rows0), torch.cat(rows1)  # SM after SM
-    B = len(models)
-    layers = [_patch_layer(first_rows if l == 0 else later_rows, l % B, l * nslots, params[l % B], params[0], l // B)
-              for l in range(steps * B)]
+    B, L = len(models), steps * len(models)
     # before step st's blocks, per row tile c, round robin over SMs: step st - 1's head of c once its FC2 of that
     # step's last block is done, then DIT_STEP(st, c) after it on the same SM; step 0 has only its DIT_STEPs
     sms, heads, dsteps = len(q0), steps - 1 if head is not None else 0, steps if step is not None else 0
     assert step is None or heads == steps - 1, "DIT_STEP reads the head of the step before"
     ctiles = sorted(name[1] for name in slots if name[0] == "fc2")
     n = len(ctiles)
-    head_base = len(layers) * nslots  # the heads' slots come after every layer's, then the DIT_STEPs'
+    head_base = L * nslots  # the heads' slots come after every layer's, then the DIT_STEPs'
     step_base = head_base + heads * n
     bslots, bcounts = {}, {}
     for st in range(steps):
@@ -398,7 +398,7 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
             bcounts[("fc2", st, c)] = counts[("fc2", c)]
             bslots[("head", st, c)], bcounts[("head", st, c)] = head_base + 1 + st * n + i, 1
             bslots[("dstep", st, c)], bcounts[("dstep", st, c)] = step_base + 1 + st * n + i, 1
-    before = []  # per step: each SM's rows that run before its blocks, or None
+    before, norm1_wait = [], []  # per step: each SM's rows that run before its blocks, the slot of tile 0 norm1 waits on
     for st in range(steps):
         queues = [[] for _ in range(sms)]
         for i, c in enumerate(ctiles):
@@ -412,44 +412,59 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
                 queues[i % sms].append(ins)
         if not any(queues):
             before.append(None)
+            norm1_wait.append(None)
             continue
         before.append(_serialize(queues, bslots, bcounts, dev))
-        # the step's norm1 of tile c waits on DIT_STEP of c (it writes x), or with no DIT_STEP on the head of c, so
-        # the step's first block writes x only after the head read it
-        own = layers[st * B]
-        norm1 = (own[:, 0] == NormModQuant.opcode()) & (own[:, 5] == 0)
-        i = torch.searchsorted(torch.tensor(ctiles, dtype=own.dtype, device=dev), own[norm1, 1]).to(own.dtype)
-        own[norm1, WAIT2_SLOT_WORD] = (step_base + 1 + st * n if st < dsteps else head_base + 1 + (st - 1) * n) + i
-        own[norm1, WAIT2_SLOT_WORD + 1] = 1
+        norm1_wait.append(step_base + 1 + st * n if st < dsteps else head_base + 1 + (st - 1) * n)
 
-    # SM s runs its part of block 0, then of block 1, ..., each step's heads and DIT_STEPs before the step's blocks
+    # every SM's queue written straight into one table, a layer patched at a time: its part of block 0, then of
+    # block 1, ..., each step's heads and DIT_STEPs before the step's blocks
     n0, n1 = [len(q) for q in q0], [len(q) for q in q1]
     off0, off1 = [0], [0]
     for a, b in zip(n0, n1):
         off0.append(off0[-1] + a)
         off1.append(off1[-1] + b)
-    per_sm = []
-    for s in range(sms):
-        parts = []
-        for l in range(len(layers)):
-            if l % B == 0 and before[l // B] is not None:
-                parts.append(before[l // B][s])
-            parts.append(layers[l][off0[s]:off0[s + 1]] if l == 0 else layers[l][off1[s]:off1[s + 1]])
-        per_sm.append(torch.cat(parts))
-    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, len(layers)
+    lens = [n0[s] + (L - 1) * n1[s] + sum(b[s].shape[0] for b in before if b is not None) for s in range(sms)]
+    table = first_rows.new_zeros(sms, max(lens), first_rows.shape[1])
+    pos = [0] * sms
+
+    def put(s, rows):
+        table[s, pos[s]:pos[s] + rows.shape[0]] = rows
+        pos[s] += rows.shape[0]
+
+    ctile_t = torch.tensor(ctiles, dtype=first_rows.dtype, device=dev)
+    for l in range(L):
+        layer = _patch_layer(first_rows if l == 0 else later_rows, l % B, l * nslots, params[l % B], params[0], l // B)
+        rows_before = before[l // B] if l % B == 0 else None
+        if rows_before is not None:
+            # the step's norm1 of tile c waits on DIT_STEP of c (it writes x), or with no DIT_STEP on the head of c,
+            # so the step's first block writes x only after the head read it
+            norm1 = (layer[:, 0] == NormModQuant.opcode()) & (layer[:, 5] == 0)
+            i = torch.searchsorted(ctile_t, layer[norm1, 1]).to(layer.dtype)
+            layer[norm1, WAIT2_SLOT_WORD] = norm1_wait[l // B] + i
+            layer[norm1, WAIT2_SLOT_WORD + 1] = 1
+        off = off0 if l == 0 else off1
+        for s in range(sms):
+            if rows_before is not None:
+                put(s, rows_before[s])
+            put(s, layer[off[s]:off[s + 1]])
+    assert pos == lens
+    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, L
     g.layer_lens = (n0, n1)  # per SM: instructions of block 0 and of each later block, for first_layers
-    g.layer_end = ends[1] if len(layers) > 1 else ends[0]  # simulated end of the last block, None for "rr"
+    g.layer_end = ends[1] if L > 1 else ends[0]  # simulated end of the last block, None for "rr"
     g.slot_end = step_base + dsteps * n  # appended instructions take their slots after this
-    set_queues(g, per_sm, g.slot_end, timings)
+    set_instructions(g, table, lens, g.slot_end, timings)
     return g
 
 
 def first_layers(g, n: int) -> torch.Tensor:
     """build_layers' instructions for the first n blocks, each SM's queue cut after block n - 1"""
     n0, n1 = g.layer_lens
-    rows = [r[:a + (n - 1) * b] for r, a, b in zip(g.sm_rows, n0, n1)]
-    longest = max(r.shape[0] for r in rows)
-    return torch.stack([torch.cat([r, r.new_zeros(longest - r.shape[0], r.shape[1])]) for r in rows])
+    cut = [a + (n - 1) * b for a, b in zip(n0, n1)]
+    out = g.instructions[:, :max(cut)].clone()
+    for s, c in enumerate(cut):
+        out[s, c:] = 0  # NoOps
+    return out
 
 
 def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams,
@@ -462,8 +477,7 @@ def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, 
     norm1, norm2 = is_op(NormModQuant) & (base[:, 5] == 0), is_op(NormModQuant) & (base[:, 5] == 1)
     qkv = is_op(GemmQkv)
     ins = base.clone()
-    ins[:, LAYER_WORD] = layer
-    ins[:, STEP_WORD] = step
+    ins[:, LAYER_STEP_WORD] = (step << 16) | layer
     for word, present in ((signal, base[:, signal] > 0), (SIGNAL_SLOT2_WORD, base[:, SIGNAL_SLOT2_WORD] > 0),
                           (wait, base[:, count] > 0), (wait2, base[:, count2] > 0)):
         ins[:, word] += present * shift  # every layer has its own slots

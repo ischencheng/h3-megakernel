@@ -1,5 +1,5 @@
 """Plan step 1 (megakernel/results/one-launch-plan.md): several denoising steps' DiT blocks in one launch, each step
-reading its own AdaLN and norm_out tables through STEP_WORD, on random weights at 832x480.
+reading its own AdaLN and norm_out tables through the step in LAYER_STEP_WORD, on random weights at 832x480.
 
 Checks, each on the same inputs:
   blocks:  x after a launch of 2 steps equals two launches of 1 step, each with that step's AdaLN tables, bit for bit

@@ -103,10 +103,10 @@ struct DitHeadOp : megakernel::NoOp<config> {
             const int warp_row0 = s.instruction()[1] * 128 + 16 * (w / 4 + (w % 4) * 2); // group::load's rows of warp w
             const int row_top = warp_row0 + lane / 4, row_bot = row_top + 8;
             const int S = g.x.rows();
-            const long long out_row0 = (long long)s.instruction()[STEP_WORD] * S; // head_v and head_a are [steps * S, ...]
+            const long long out_row0 = (long long)ins_step(s.instruction()) * S; // head_v and head_a are [steps * S, ...]
             const long long stride = g.head_table.cols(); // [shift 5376 | 1 + scale 5376], fp32
             const int steps = g.adaln_table.depth() / (g.norm_weight_vec.rows() / 2); // adaln_table is [steps * blocks, ...]
-            const float *step_table = g.head_table.raw_ptr + (long long)s.instruction()[STEP_WORD] * (g.head_table.rows() / steps) * stride; // head_table is [steps * timesteps, ...]
+            const float *step_table = g.head_table.raw_ptr + (long long)ins_step(s.instruction()) * (g.head_table.rows() / steps) * stride; // head_table is [steps * timesteps, ...]
             const float *tab_top = step_table + (row_top < S ? g.head_index.raw_ptr[row_top] : 0) * stride;
             const float *tab_bot = step_table + (row_bot < S ? g.head_index.raw_ptr[row_bot] : 0) * stride;
             const kittens::bf16 *w_hi = g.head_w.raw_ptr, *w_lo = g.head_w.raw_ptr + OUT * HIDDEN_DIM;

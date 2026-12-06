@@ -148,7 +148,7 @@ struct GemmT : megakernel::NoOp<config> {
             if (kittens::laneid() != 0) return; // one thread issues every block load
             wait_for_producers(g, s);
             const int row_tile = s.instruction()[1], col_tile = s.instruction()[2];
-            const int layer = s.instruction()[LAYER_WORD]; // B and SFB are this layer's weight
+            const int layer = ins_layer(s.instruction()); // B and SFB are this layer's weight
             const auto &[A, SFA, B, SFB] = operands(g);
             using tile_t = kittens::st_fp8e4m3<128, CHUNK_COLS / 2>;
             using wide_t = kittens::st_fp8e4m3<BN, CHUNK_COLS / 2>; // B: 256 rows, one TMA
@@ -287,7 +287,7 @@ struct GemmT : megakernel::NoOp<config> {
                 const int section = col0 / H3_ATTN_DIM, head = (col0 % H3_ATTN_DIM) / H3_HEAD_DIM;
                 // every lane runs the norm (it shuffles within quads); rope tables cover whole 128-row tiles
                 if (section < 2) qk_norm_rope(g, y, row, (section == 0 ? g.q_norm_weight : g.k_norm_weight).raw_ptr +
-                                                         s.instruction()[LAYER_WORD] * H3_HEAD_DIM); // this layer's weight
+                                                         ins_layer(s.instruction()) * H3_HEAD_DIM); // this layer's weight
                 int dst_row = row;
                 if (s.instruction()[4]) { // compact rows: scatter into tile order, never touching pad rows (they stay zero)
                     if (row >= g.row_map.cols()) return;
@@ -301,8 +301,8 @@ struct GemmT : megakernel::NoOp<config> {
                 if (row >= g.x.rows()) return; // pad rows past S
                 const int t = g.adaln_index.raw_ptr[row];
                 const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
-                const long long table_layer = (long long)s.instruction()[STEP_WORD] * (g.norm_weight_vec.rows() / 2) +
-                                              s.instruction()[LAYER_WORD]; // adaln_table is [steps * blocks, ...], 2 norm rows per block
+                const long long table_layer = (long long)ins_step(s.instruction()) * (g.norm_weight_vec.rows() / 2) +
+                                              ins_layer(s.instruction()); // adaln_table is [steps * blocks, ...], 2 norm rows per block
                 const kittens::bf16 *gate = g.adaln_table.raw_ptr + (table_layer * g.adaln_table.rows() + t) *
                                             g.adaln_table.cols() + gate_off + col0 + 2 * tid; // this step's and layer's table
                 kittens::bf16 *x = g.x.raw_ptr + (long long)row * HIDDEN_DIM + col0 + 2 * tid;
