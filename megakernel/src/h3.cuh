@@ -59,7 +59,7 @@ using config = megakernel::default_config;
 
 #define H3_VIDEO_TOKENS 37296
 #define H3_AUDIO_TOKENS 414
-#define H3_NUM_TILES 668
+#define H3_NUM_TILES 704
 
 // constants for the h3 video decoder: 26 vit blocks of 32 heads of 64
 #define DEC_BLOCKS 26
