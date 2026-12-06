@@ -51,20 +51,34 @@ DiT, or Diffusion Transformer, is the bulk of the inference time when serving Mi
 Once we have video and audio latents, what remains is converting them into an actual `.mp4` file which can be consumed by humans. That is the job of the decoder portion. The decoder portion also uses a similar transformer architecture and runs 26 times. You can think of it as analgous to one of the 8 denoising steps described above, but with the job of ultimately mapping our denoised latents until a pixel tile which is an actual portion of the frame of our video.
 
 
-## Hazy Megakernel Framework
+# Hazy Megakernel Framework
 
 This is the meat of our optimization and engineering effort. In measuring our performance, we benchmarked against [FastVideo](https://github.com/hao-ai-lab/FastVideo), which offers the architecture specifically for the NVFP4 quantized checkpoint we are interested in. Due to the quality tradeoffs of this model, there has been very little work at further optimizing for this size, but we believe at this size there is significant room to make further improvement gains via overlapping and cutting down on kernel overhead, and thus this is a new contribution to the field.
 
-### Compiler
 Hazy research provides us with a runtime and framework which launches a single CUDA kernel with the same number of blocks as SMs on the GPU. Before launching this kernel, Hazy provides some Python scripts which allow for divvying up a set of instructions onto each of these SMs and putting them in a spot in global memory reserved for each SM to use. Then, once the kernel has launched, no further launches are required as the individual SMs run their block which simply runs each instruction in order. The Hazy runtime specifies that two instructions are loaded into shared memory at once, so that overlapping between consecutive instructions is seemless (globals can be loaded into shared memory for the following instruction while GPU computation for the previous instruction is still occuring, this is key to overlapping speedup gains we observe in the performance section).
 
 That gives us two core engineering challenges: writing each operation required for the diffusion transformer and video transformer decoder (think normalization, matrix multiplication, sparse attention, etc.) into operations that Hazy accepts as instructions, and then a way to schedule these instructions onto SMs and enforce dependencies between them (e.g., cant project out the softmax / results of attention, which rely on the sum of the entire column, until all of the attention scores have been computed).
 
+## Our Work
+
 ### Part 1. Operations
 
-As discribed above, operations complete the work. One SM runs one block, which runs one operation at a time. However, that operation has 5 predefined roles for a total of 12 warps. 8 of the warps are designated as `consumer` warps and each take 1/8 of the computing work to complete the instruction. Below is an overview of the rest of the roles which have to be written (each as its own struct with a `run` function overload).
+As discribed above, operations complete the work. One SM runs one block, which runs one operation at a time. However, that operation has 4 predefined roles for a total of 12 warps. 8 of the warps are designated as `consumer` warps and each take 1/8 of the computing work to complete the instruction. Below is an overview of the rest of the roles which have to be written (each as its own struct with a `run` function overload).
+
+Each operation is given an integer opcode, and each operation has a specific signature of arguments that are provided in the instruction which is loaded into globals (this instruction is an array of 16 32-bit integers). For example, if the Hazy runtime reads that the next operation to execute carries the opcode `NORM_MOD_QUANT`, it will launch 12 warps for the implementations of each role as defined in the `NORM_MOD_QUANT` CUDA header (`megakernel/src/ops/norm_mod_quant.cuh`). Below explains each role and the execution function written for it.
+
+Role:
+* **Controller**: This is the warp responsible for intra-instruction synchronization. It creates semaphores for use to signal when the remaining warps are able to access the shared memory pages that globals (such as model weights or hidden tensors) are loaded into. It also specifies a function used by the runtime to determine which order the shared memory pages will be released in. Each block has 5 shared memory pages allocated which are initially acquired in the controller warp for use for the instruction.
+* **Loader**: This warp loads chunks of the input into the shared memory pages once the semaphore is in the empty state, and then signals that the semaphore is in the full state, allowing the worker warps (consumers) to use the shared memory pages to perform computation. This allows for some overlap as the following instruction can begin to load from memory while consumers on the previous instruction are finishing up.
+* **Consumer**: Consumers loop over the 1/8 of the work which is assigned to them and read respective data from the shared pages to put in their thread's registers for computation. Each thread of each consumer signals the semaphore when it is done with the shared page, so that the page can then be reloaded with the next chunk. Computation itself is then done on registers on each thread, which then writes the output back to globals
+* **Storer**: Instead of writing the output to globals, the storer can have an additional shared memory page allocated to it and the consumers can write to this shared memory page, which is then effectively a batched write from shared memory to globals for better memory locality. We did not find this to improve performance however, and amended our implementation to write directly to globals from the consumer. 
+
+### Part 2. Scheduling onto the SMs
 
 
+# Final Performance Analysis
+
+# Iterations and Improvements
 
 ### Compiler
 scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
