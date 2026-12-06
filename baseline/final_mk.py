@@ -46,6 +46,7 @@ class FinalMk(full_swap.FullSwap):
         self.first = {}  # the warmup's step 0: the model's arguments, block 0's inputs and attention metadata
         self.sched = None  # the warmup's video and audio schedules: (timesteps, sigmas, stochastic)
         self.vae.check_blocks = ()  # vae_swap's block checks would run on Rows
+        self.vae_module = None  # the VAE, from the warmup's decode: the launch is built at the first arm final request
         self.timeline = os.environ.get("H3MK_FINAL_TIMELINE") == "1"  # fastvideo_capacity.py --timeline
         self.timeline_saved = False
         final = self
@@ -66,6 +67,8 @@ class FinalMk(full_swap.FullSwap):
 
         @functools.wraps(stage_forward)
         def stage(module, batch, args):
+            if final.arm == "final" and not final.ready and final.vae_module is not None:
+                final.prepare(final.vae_module)  # here, not in the warmup's decode: FastVideo's VAE has its memory back
             if final.arm == "final" and final.ready:
                 return final.denoise(batch)
             out = stage_forward(module, batch, args)
@@ -97,12 +100,16 @@ class FinalMk(full_swap.FullSwap):
         torch.cuda.synchronize()
         g, (start_ev, end_ev) = self.dit.g, self.dit.events[-1]
         ins, t = g.instructions, g.timings
-        s0 = t[..., 11]  # int32 differences wrap the same way the clocks do
-        start = s0 + (t[..., 11:27:2] - s0[..., None]).amin(-1)  # the consumer warps' first start and last end
-        dur = s0 + (t[..., 12:28:2] - s0[..., None]).amax(-1) - start
-        wait = torch.where(t[..., 45] != 0, t[..., 45] - start, 0).clamp(min=0)  # inputs ready (slot 45), if it waited
+        s0, warps = t[..., 11], min(8, (t.shape[-1] - 11) // 2)  # the consumer warps the record holds (TIMING_SLOTS)
+        start = s0 + (t[..., 11:11 + 2 * warps:2] - s0[..., None]).amin(-1)  # their first start and last end; int32
+        dur = s0 + (t[..., 12:12 + 2 * warps:2] - s0[..., None]).amax(-1) - start  # differences wrap as the clocks do
+        if t.shape[-1] > 45:  # inputs ready (slot 45), if it waited
+            wait = torch.where(t[..., 45] != 0, t[..., 45] - start, 0).clamp(min=0)
+        else:  # a short record: waiting for inputs counts as busy
+            wait = torch.zeros_like(start)
         out = Path(os.environ.get("OUT_DIR", "out")) / "final_timeline.pt"
         torch.save({"opcode": ins[..., 0].to(torch.uint8).cpu(), "step": (ins[..., 9] >> 16).to(torch.uint8).cpu(),
+                    "warps": warps, "has_wait": t.shape[-1] > 45,
                     "start": start.cpu(), "dur": dur.cpu(), "wait": wait.cpu(), "lens": list(g.sm_lens),
                     "launch_ms": start_ev.elapsed_time(end_ev), "steps": self.steps}, out)
         self.timeline_saved = True
@@ -161,7 +168,7 @@ class FinalMk(full_swap.FullSwap):
                 self.vae.mk = mk
         out = self.vae_decode_clip(module, z)  # the first call loads and packs the decoder (vae_swap)
         if self.arm == "fastvideo" and not self.ready and self.ref_tables:
-            self.prepare(module)
+            self.vae_module = module  # the warmup ran every step: the first arm final request builds the launch
         return out
 
     def shift_scale(self, temb):
@@ -258,7 +265,8 @@ class FinalMk(full_swap.FullSwap):
         cos, sin = one_launch.OneLaunch.rope(self, dec, fake, tokens)
         weights = {**self.vae.mk.weights, "dec_cos": cos.repeat(tiles, 1), "dec_sin": sin.repeat(tiles, 1)}
         append_decoder(g, head, din, weights, self.vae.mk.eps, len(dec.transformer_blocks), vae=fake,
-                       decode_clip=vae_swap._DECODE_CLIP, keep_blocks=False, timings=self.timeline)
+                       decode_clip=vae_swap._DECODE_CLIP, keep_blocks=False, timings=self.timeline,
+                       dec_waves=int(os.environ.get("H3MK_DEC_WAVES", "2")))  # fastvideo_capacity.py --dec-waves
         mem("after append_decoder")
 
         # DIT_STEP's inputs (the latents are this request's, set again by each request), every step's tables
@@ -266,6 +274,14 @@ class FinalMk(full_swap.FullSwap):
         set_step_inputs(g, kw["hidden_states"][0], kw["audio_hidden_states"][0], video_rows, audio_rows, text, text_rows,
                         tr.proj_in.weight, tr.proj_in.bias, tr.audio_proj_in.weight, tr.audio_proj_in.bias)
         decoder_reads_step_latents(g)
+        # what the final arm never uses again: vae_swap's decoder buffers per clip shape (its weights stay, g holds
+        # them), and with no FastVideo arm after the warmup, FastVideo's own FC1 weights (the launch's are repacked)
+        self.vae.mk.runs.clear()
+        if os.environ.get("H3MK_FINAL_ONLY") == "1":
+            for b in self.dit.blocks:
+                for name in ("_nvfp4_weight", "_nvfp4_weight_scale"):
+                    setattr(b.ff.fc_in, name, getattr(b.ff.fc_in, name).new_empty(0))
+        torch.cuda.empty_cache()
         g.adaln_table = adaln.flatten(0, 1).contiguous()  # [steps * blocks, rows, 6 x 5376]
         g.head_table = head_tab.reshape(-1, head_tab.shape[-1]).contiguous()  # [steps * timesteps, 2 x 5376]
         self.video_rows, self.audio_rows, self.steps, self.ready = video_rows, audio_rows, steps, True

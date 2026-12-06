@@ -11,8 +11,9 @@ CUTLASS = os.environ.get("H3MK_CUTLASS", "/FastVideo/fastvideo-kernel/include/cu
 
 
 def build(verbose=True):
+    width = os.environ.get("H3MK_TIMING_STORE_WIDTH", "48")  # timing slots stored per instruction (config.cuh)
     return load(
-        name="h3_mk",
+        name="h3_mk" if width == "48" else f"h3_mk_t{width}",
         sources=[str(SRC / "h3.cu")],
         extra_include_paths=[str(SRC), str(ROOT / "megakernel" / "include"), str(ROOT / "ThunderKittens" / "include"),
                              f"{CUTLASS}/include"],
@@ -26,6 +27,7 @@ def build(verbose=True):
             "--expt-relaxed-constexpr",
             "-Xcompiler=-fno-strict-aliasing",
             "-Xcompiler=-Wno-psabi",
+            f"-DH3MK_TIMING_STORE_WIDTH={width}",
             *os.environ.get("H3MK_NVCC_FLAGS", "").split(),  # e.g. -Xptxas=-v, -DMK_NO_SETMAXNREG
         ],
         extra_cflags=["-std=c++20"],

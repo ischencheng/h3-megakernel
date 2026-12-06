@@ -16,7 +16,12 @@ struct default_config {
 
     // Timing info
     static constexpr int TIMING_WIDTH = 128;
-    static constexpr int TIMING_STORE_WIDTH = 48; // slots 0-47 reach g.timings: what the timelines read (11-26 consumer warps, 45 inputs ready)
+#ifndef H3MK_TIMING_STORE_WIDTH
+#define H3MK_TIMING_STORE_WIDTH 48
+#endif
+    // slots that reach g.timings: 48 has what the bubble charts read (11-26 consumer warps, 45 inputs ready); 16 (build.py,
+    // H3MK_TIMING_STORE_WIDTH) keeps consumer warps 0 and 1 only, for a whole long launch's timeline
+    static constexpr int TIMING_STORE_WIDTH = H3MK_TIMING_STORE_WIDTH;
     using timing_t = int[TIMING_WIDTH];
 
     // How many semaphores are available for dynamic use?

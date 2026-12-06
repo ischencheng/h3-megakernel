@@ -569,6 +569,7 @@ class DecRowquant(Instruction):
     source: int  # s.instruction()[3]: DEC_X_NORM1, DEC_O, DEC_X_NORM2 or DEC_H
     block: int   # s.instruction()[4]: picks the norm weights
     eps: int     # s.instruction()[5]: norm eps as float32 bits
+    x_row0: int = 0  # s.instruction()[6]: dec_x row of the wave's row 0 (decoder.decoder_rows' waves); other buffers hold the wave
 
     @classmethod
     def opcode(cls) -> int:
@@ -596,6 +597,7 @@ class DecGemm(Instruction):
     block: int   # s.instruction()[4]
     eps: int     # s.instruction()[5]: qk norm eps as float32 bits
     buffer: int  # s.instruction()[6]: which of the two q, k, v buffers
+    x_row0: int = 0  # s.instruction()[7]: dec_x row of the wave's row 0, as DecRowquant's
 
     @classmethod
     def opcode(cls) -> int:

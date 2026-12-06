@@ -89,7 +89,19 @@ def main():
                              "per-SM timings of it")
     parser.add_argument("--timeline", action="store_true",
                         help="final_mk.py: record every instruction's timings in arm final's launch, to final_timeline.pt")
+    parser.add_argument("--timing-width", type=int, default=48, choices=(16, 48),
+                        help="timing slots the megakernel stores per instruction: 48 for the bubble charts, 16 for a "
+                             "whole launch's timeline (--timeline) where 48 would not fit")
+    parser.add_argument("--dit-mode", default="sim", choices=("sim", "rr"),
+                        help="dit_swap.py: SM queues by simulated finish times (sim) or round robin (rr)")
+    parser.add_argument("--dec-waves", type=int, default=2,
+                        help="final_mk.py: the video decoder runs on this many waves of tiles, reusing one wave's buffers")
     args = parser.parse_args()
+    os.environ["H3MK_DEC_WAVES"] = str(args.dec_waves)
+    os.environ["H3MK_TIMING_STORE_WIDTH"] = str(args.timing_width)
+    os.environ["H3MK_DIT_MODE"] = args.dit_mode
+    if args.swap == "final" and args.arms and "fastvideo" not in args.arms:
+        os.environ["H3MK_FINAL_ONLY"] = "1"  # final_mk.py frees FastVideo's FC1 weights after the warmup
     if args.timeline:
         os.environ["H3MK_FINAL_TIMELINE"] = "1"
     if args.no_checks:

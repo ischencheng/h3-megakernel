@@ -125,7 +125,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
     // tile (mi, ni) of the warp: elements 0, 1 are row g, columns 2t, 2t + 1; elements 2, 3 are row g + 8
     template <typename globals>
     __device__ static inline void epilogue(const globals &g, const int *ins, const int (&acc)[2][8][4], int wm, int wn, int lane) {
-        const int gr = lane >> 2, t = lane & 3, rows = g.dec_x.rows();
+        const int gr = lane >> 2, t = lane & 3, rows = g.dec_a.rows(); // the wave's rows; its dec_x rows start at ins[7]
         const int row0 = ins[2] * TILE + 32 * wm + gr, col0 = ins[3] * TILE + 64 * wn + 2 * t;
         const float *ws = g.dec_wscale.raw_ptr + channel0(ins), *wb = g.dec_wbias.raw_ptr + channel0(ins);
         const float *xs_all = ins[1] == W2 ? g.dec_s_ffn.raw_ptr : g.dec_s.raw_ptr;
@@ -165,7 +165,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
                         #pragma unroll
                         for (int ni = 0; ni < 8; ++ni) {
                             if (ni < 6 && live) {
-                                const size_t at = (size_t)r * DEC_ROTARY + ni * 8 + 2 * t;
+                                const size_t at = (size_t)(ins[7] + r) * DEC_ROTARY + ni * 8 + 2 * t; // rope by row of the whole video
                                 const float2 cs = *reinterpret_cast<const float2 *>(g.dec_cos.raw_ptr + at);
                                 const float2 sn = *reinterpret_cast<const float2 *>(g.dec_sin.raw_ptr + at);
                                 const float c2[2] = {cs.x, cs.y}, s2[2] = {sn.x, sn.y};
@@ -207,7 +207,7 @@ struct DecGemmOp : megakernel::NoOp<config> {
                             reinterpret_cast<__half *>(g.dec_h.raw_ptr)[(size_t)r * DEC_FFN + c / 2] = __float2half_rn(__fmul_rn(v0, silu));
                         } else {
                             const float *gate = g.dec_gate.raw_ptr + (size_t)(2 * ins[4] + (ins[1] == W2)) * DEC_HIDDEN;
-                            float2 *p = reinterpret_cast<float2 *>(g.dec_x.raw_ptr + (size_t)r * DEC_HIDDEN + c);
+                            float2 *p = reinterpret_cast<float2 *>(g.dec_x.raw_ptr + (size_t)(ins[7] + r) * DEC_HIDDEN + c);
                             float2 x = *p;
                             x.x = __fadd_rn(x.x, __fmul_rn(v0, gate[c]));
                             x.y = __fadd_rn(x.y, __fmul_rn(v1, gate[c + 1]));

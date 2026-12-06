@@ -243,9 +243,12 @@ def build_pipeline(models: list[DitBlockModel], head: Head, din: DecoderInput, d
 
 
 def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps, dec_blocks: int, mode: str = "sim",
-                   rq_rows: int = 128, timings: bool = True, vae=None, decode_clip=None, keep_blocks: bool = True):
+                   rq_rows: int = 128, timings: bool = True, vae=None, decode_clip=None, keep_blocks: bool = True,
+                   dec_waves: int = 1):
     """build_layers' launch g with DIT_HEAD, DEC_INPUT and the decoder blocks after its blocks; with keep_blocks,
-    g.dit_instructions keeps the blocks-only launch, for the steps before (one_launch.py)"""
+    g.dit_instructions keeps the blocks-only launch, for the steps before (one_launch.py). dec_waves > 1: the decoder
+    runs on that many waves of tiles, one after another, its buffers but dec_x holding one wave and reused; a wave's
+    row block m starts once the wave before is done with the same rows (its last block's w2 of m)"""
     dev = g.x.device
     if keep_blocks:
         g.dit_instructions = g.instructions
@@ -253,14 +256,16 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
     vidx = vidx.to(dev)
     set_head_and_input(g, head, din, vidx)
     rows = tiles * tokens
+    wave = -(-tiles // dec_waves)  # tiles a wave
+    wrows = wave * tokens
     half = lambda *shape: torch.zeros(*shape, dtype=torch.half, device=dev)
     for name, t in dec_weights.items():
         setattr(g, name, t)
-    g.dec_x = torch.zeros(rows, DEC_H, device=dev)
-    g.dec_q, g.dec_k, g.dec_v = (half(2 * tiles, tokens, 32, 64) for _ in range(3))
-    g.dec_o, g.dec_h = half(tiles, tokens, 32, 64), half(rows, 4 * DEC_H)
-    g.dec_a, g.dec_s = torch.zeros(rows, DEC_H, dtype=torch.uint8, device=dev), torch.zeros(rows, device=dev)
-    g.dec_a_ffn, g.dec_s_ffn = torch.zeros(rows, 4 * DEC_H, dtype=torch.uint8, device=dev), torch.zeros(rows, device=dev)
+    g.dec_x = torch.zeros(rows, DEC_H, device=dev)  # every tile's: the decoder's output, read after the launch
+    g.dec_q, g.dec_k, g.dec_v = (half(2 * wave, tokens, 32, 64) for _ in range(3))
+    g.dec_o, g.dec_h = half(wave, tokens, 32, 64), half(wrows, 4 * DEC_H)
+    g.dec_a, g.dec_s = torch.zeros(wrows, DEC_H, dtype=torch.uint8, device=dev), torch.zeros(wrows, device=dev)
+    g.dec_a_ffn, g.dec_s_ffn = torch.zeros(wrows, 4 * DEC_H, dtype=torch.uint8, device=dev), torch.zeros(wrows, device=dev)
 
     # a row tile's head waits on its FC2, the decoder input on every head, decoder row block m on its input
     ctiles = g.x.shape[0] // 128
@@ -272,7 +277,7 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
         before.append(ins)
     for m in range((rows + 127) // 128):
         ins = DecInput(128 * m)
-        ins.wait, ins.signal = ("head_all",), ("din", m)
+        ins.wait, ins.signal = ("head_all",), [("din", m), ("din_all",)]  # the first wave's row block m, the later waves
         before.append(ins)
     nslots, L = g.layer_nslots, g.num_layers
     base = g.slot_end  # the blocks' and heads' slots come first
@@ -283,9 +288,28 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
         ready = {("prev_fc2", name[1]): t for name, t in end.slot_time.items() if name[0] == "fc2"}
     dcost = dec_cost()
     cost = lambda ins: HEAD_COST if isinstance(ins, DitHead) else INPUT_COST if isinstance(ins, DecInput) else dcost(ins)
-    tail_rows, ntail = decoder_rows(g, tiles, tokens, dec_blocks, *dec_eps, rq_rows=rq_rows, before=before,
-                                    first_wait=lambda m: ("din", m), mode=mode, cost=cost, start=end, slot_ready=ready,
-                                    slot_base=base, ext_slots=ext)
+    tail_rows, ntail, prev = [[] for _ in g.sm_lens], 0, None
+    for t0 in range(0, tiles, wave):
+        out = {}
+        if prev is None:  # the first wave, after the heads and decoder input
+            rows_w, n = decoder_rows(g, min(wave, tiles - t0), tokens, dec_blocks, *dec_eps, rq_rows=rq_rows,
+                                     before=before, first_wait=lambda m: ("din", m), mode=mode, cost=cost, start=end,
+                                     slot_ready=ready, slot_base=base + ntail, ext_slots=ext, out_slots=out)
+        else:  # row block m once the wave before is done with its rows, and all of dec_x is written
+            last = (dec_blocks - 1) * prev["per_block"]
+            wait_ext = {("prev_wave", m): (prev[("dec_w2", 0, m)][0] + last, prev[("dec_w2", 0, m)][1])
+                        for m in range((wrows + 127) // 128) if ("dec_w2", 0, m) in prev}
+            rows_w, n = decoder_rows(g, min(wave, tiles - t0), tokens, dec_blocks, *dec_eps, rq_rows=rq_rows,
+                                     first_wait=lambda m: ("prev_wave", m), first_wait2=("din_all",), mode=mode,
+                                     cost=dcost, slot_ready={name: 0.0 for name in [*wait_ext, ("din_all",)]},
+                                     slot_base=base + ntail, ext_slots={**wait_ext, ("din_all",): din_all},
+                                     x_row0=t0 * tokens, out_slots=out)
+        if prev is None:
+            din_all = out[("din_all",)]
+        for s, r in enumerate(rows_w):
+            tail_rows[s].append(r)
+        ntail, prev = ntail + n, out
+    tail_rows = [torch.cat(parts) for parts in tail_rows]
     # one new table: each SM's block rows, then its decoder rows; the old table is freed unless kept
     old, lens = g.instructions, g.sm_lens
     new_lens = [a + t.shape[0] for a, t in zip(lens, tail_rows)]

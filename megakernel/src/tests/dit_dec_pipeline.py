@@ -6,6 +6,7 @@ Checks, each on the same inputs:
   input:   with no decoder blocks, dec_x against the same Euler step, denormalize, post_quant_conv and proj_in in
            PyTorch on head_v, with FastVideo's own unpatchify and VAE tiling deciding which latent each row reads
   decoder: dec_x after the decoder blocks equals two launches (the blocks and the hand-off, then the decoder alone)
+  waves:   the same launch with the decoder in 2 waves of tiles, reusing one wave's buffers, gives the same dec_x
 Then the time of one launch against those two, and the share of SM time not working.
 
 usage: python dit_dec_pipeline.py [dit blocks] [decoder blocks]
@@ -20,7 +21,7 @@ import dec_block as dec  # puts stages/video_decoder on sys.path
 from decoder import decoder_rows
 from dit_block import build_layers, random_model
 from instructions import DEC_BLOCKS, H3Globals
-from pipeline import (C, DEC_H, H, PATCH, DecoderInput, Head, build_pipeline, decoder_index_maps,
+from pipeline import (C, DEC_H, H, PATCH, DecoderInput, Head, append_decoder, build_pipeline, decoder_index_maps,
                       decoder_input_reference, head_reference)
 from scheduler import set_queues
 
@@ -116,6 +117,13 @@ def main():
     torch.cuda.synchronize()
     ok_d = torch.equal(g.dec_x, gd.dec_x) and torch.equal(g.x, x_ref) and bool(torch.isfinite(g.dec_x).all())
     print(f"decoder: one launch equals the two launches: {ok_d}  {'PASS' if ok_d else 'FAIL'}", flush=True)
+    gw = append_decoder(build_layers(models, timings=False), head, din, w, eps, dec_blocks, timings=False, dec_waves=2)
+    launcher(gw)()
+    torch.cuda.synchronize()
+    ok_w = torch.equal(gw.dec_x, g.dec_x) and torch.equal(gw.x, x_ref)
+    print(f"waves:   decoder in 2 waves of {gw.dec_q.shape[0] // 2} tiles equals 1 wave: {ok_w}  "
+          f"{'PASS' if ok_w else 'FAIL'}", flush=True)
+    del gw
 
     t_one, t_i, t_d, t_a = (gpu_ms(f, warmup=1, iters=3) for f in (run, run_i, run_d, run_a))
     ins = g.instructions.cpu()
@@ -138,7 +146,7 @@ def main():
     print(f"  two launches                           {t_i + t_d:9.3f}")
     print(f"  one launch                             {t_one:9.3f}   saved {t_i + t_d - t_one:.3f}")
     print(f"  one launch: SM time not working {100 * idle:.1f}%")
-    if not (ok_x and ok_v and ok_in and ok_d):
+    if not (ok_x and ok_v and ok_in and ok_d and ok_w):
         raise SystemExit(1)
 
 

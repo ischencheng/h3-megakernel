@@ -4,6 +4,8 @@ Ported from Hazy Research's Megakernels (megakernels/scheduler.py, MIT).
 Only the imports and the model type hints changed.
 """
 
+import os
+
 import heapq
 from dataclasses import dataclass, field, replace
 
@@ -20,7 +22,7 @@ WAIT2_SLOT_WORD = 10  # words 10-11: a second slot to wait on and its count, 0 f
 SIGNAL_SLOT2_WORD = 12  # a second signal slot, 0 for none; must match h3.cuh
 SIGNAL_SLOT_WORD = 13  # words 13-15 hold signal slot, wait slot, wait count; must match h3.cuh
 INTS_PER_INSTRUCTION = 16 # must match config.cuh
-TIMING_SLOTS = 48 # timing slots stored per instruction; must match config.cuh's TIMING_STORE_WIDTH
+TIMING_SLOTS = int(os.environ.get("H3MK_TIMING_STORE_WIDTH", "48"))  # timing slots stored per instruction; config.cuh's TIMING_STORE_WIDTH, set by build.py
 
 
 @dataclass

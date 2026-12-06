@@ -254,6 +254,9 @@ class DitBlock(ScheduleBuilder):
         # QKV of compact tile c signals slots c and c - 1, so slot c covers compact tiles c and c + 1
         one = lambda names: names[0] if len(names) == 1 else names
         gate_signal = lambda r: one([("gate", c) for c in block_ctiles(r)])
+        # key tiles a query block reads, the schedule's cost of its AttnSparse: prefix rows stay dense (VsaSelect)
+        sel = p.vsa_prefix * bool(p.vsa_flags & VsaSelect.EXEMPT) + sum(p.vsa_spans[2::3])
+        keys = lambda r: tiles if p.vsa_flags & VsaSelect.DENSE or 2 * r < p.vsa_prefix else min(sel, tiles)
         prev_fc2 = lambda c: None if not layered else ("prev_fc2", c) if overlap else ("prev_block",)  # block before
 
         if overlap:
@@ -263,7 +266,7 @@ class DitBlock(ScheduleBuilder):
             quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0], g),
                       [("pool", g), ("ready", g)]) for g in groups for r in blocks]
             # rows in order within a head group, so the out projection of the first rows starts early
-            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), keys(r)), ("ready", h // HEAD_GROUP),
                        [("sparse", r, h // HEAD_GROUP), ("sparse_all",)])
                       for g in groups for r in blocks for h in range(g * HEAD_GROUP, (g + 1) * HEAD_GROUP)]
             gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r, h // HEAD_GROUP), gate_signal(r))
@@ -274,7 +277,7 @@ class DitBlock(ScheduleBuilder):
                    for c in ctiles for n in range(qkv_cols)]
             quant = [(AttnQuant(r, g * HEAD_GROUP, HEAD_GROUP, QKV | VSA_POOL), ("qkv", block_ctiles(r)[0]),
                       [("pool", g), ("ready", g)]) for r in blocks for g in groups]
-            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), 1), ("ready", h // HEAD_GROUP),
+            sparse = [(AttnSparse(h, r, f32_bits(SCALE_LOG2), keys(r)), ("ready", h // HEAD_GROUP),
                        [("sparse", r), ("sparse_all",)]) for h in range(HEADS) for r in blocks]
             gate = [(AttnGate(r, h, f32_bits(p.gsf_out), 1), ("sparse", r), gate_signal(r))
                     for h in range(HEADS) for r in blocks]
@@ -325,13 +328,16 @@ class DitBlock(ScheduleBuilder):
 DIT_COSTS = {3: 0.29, 9: 0.055, 6: 0.109, 7: 0.052, 8: 0.074, 13: 0.008, 10: 0.070, 11: 0.050, 12: 0.131}
 
 
-def dit_cost(costs: dict | None = None):
-    """costs: {opcode: ms}, optionally {(ATTN_SPARSE, query block): ms} since the key count differs per row"""
+def dit_cost(costs: dict | None = None, ref_keys: int = 1):
+    """costs: {opcode: ms}, optionally {(ATTN_SPARSE, query block): ms} since the key count differs per row;
+    else an AttnSparse costs ATTN_SPARSE's ms scaled by its key tiles (num_blocks) over ref_keys"""
     table = costs or DIT_COSTS
 
     def cost(ins):
         if isinstance(ins, AttnSparse) and (ins.opcode(), ins.q_block) in table:
             return table[(ins.opcode(), ins.q_block)]
+        if isinstance(ins, AttnSparse):
+            return table.get(ins.opcode(), 0.0) * ins.num_blocks / ref_keys
         return table.get(ins.opcode(), 0.0)
     return cost
 
@@ -344,7 +350,7 @@ def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True
     sms = globs.sm_count()
     if mode == "rr":
         return round_robin_assign_to_sms(first, sms), round_robin_assign_to_sms(later, sms), first, (None, None)
-    cost = dit_cost(costs)
+    cost = dit_cost(costs, min(i.num_blocks for i in first if isinstance(i, AttnSparse)))  # rows that are not dense cost DIT_COSTS[8]
     q0, end = simulate_assign(first, sms, cost)
     prev = {("prev_block",): end.slot_time[("block",)], ("prev_sparse",): end.slot_time[("sparse_all",)],
             **{("prev_fc2", name[1]): t for name, t in end.slot_time.items() if name[0] == "fc2"}}

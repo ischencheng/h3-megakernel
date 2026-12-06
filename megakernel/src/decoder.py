@@ -53,9 +53,11 @@ def deps(ins, wait=None, signal=None):
     return ins
 
 
-def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block=0, rq_rows=ROWS_PER_OP, first_wait=None):
+def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block=0, rq_rows=ROWS_PER_OP, first_wait=None,
+                     first_wait2=None, x_row0=0):
     # blocks first_block.. on tiles x tokens rows; a wait is for every instruction that signals the slot
-    # rq_rows: rows per rowquant; first_wait(m): what block 0's row block m waits on; a later first_block waits on w2
+    # rq_rows: rows per rowquant; first_wait(m) and first_wait2: what block 0's row block m waits on; a later first_block
+    # waits on w2; x_row0: dec_x row of row 0 (a wave of tiles: every other buffer holds just these rows)
     rows = tiles * tokens
     nrb = (rows + ROWS_PER_OP - 1) // ROWS_PER_OP  # row blocks
     qblocks = (tokens + QROWS - 1) // QROWS
@@ -76,44 +78,50 @@ def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block
         e1, e2, eq = f32_bits(norm_eps[blk][0]), f32_bits(norm_eps[blk][1]), f32_bits(qk_eps[blk])
         for m in range(nrb):
             for r, n in parts(m):
-                node(deps(DecRowquant(r, n, DEC_X_NORM1, blk, e1),
-                          ("dec_w2", blk - 1, m) if blk else first_wait(m) if first_wait else None, ("dec_rq1", blk, m)))
+                ins = deps(DecRowquant(r, n, DEC_X_NORM1, blk, e1, x_row0),
+                           ("dec_w2", blk - 1, m) if blk else first_wait(m) if first_wait else None, ("dec_rq1", blk, m))
+                if not blk:
+                    ins.wait2 = first_wait2
+                node(ins)
         for m in range(nrb):
             for n in range(3 * H // 128):  # a row block spans one or two tiles
-                node(deps(DecGemm(DEC_QKV, m, n, blk, eq, buf), ("dec_rq1", blk, m), [("dec_qkv", blk, b) for b in row_tiles[m]]))
+                node(deps(DecGemm(DEC_QKV, m, n, blk, eq, buf, x_row0), ("dec_rq1", blk, m), [("dec_qkv", blk, b) for b in row_tiles[m]]))
         for b in range(tiles):
             for h in range(32):
                 for qb in range(qblocks):  # 128 query rows span one or two row blocks
                     node(deps(DecAttn(b, h, qb, buf), ("dec_qkv", blk, b), [("dec_attn", blk, m) for m in attn_rbs[b, qb]]))
         for m in range(nrb):
             for r, n in parts(m):
-                node(deps(DecRowquant(r, n, DEC_O, blk, 0), ("dec_attn", blk, m), ("dec_rq2", blk, m)))
+                node(deps(DecRowquant(r, n, DEC_O, blk, 0, x_row0), ("dec_attn", blk, m), ("dec_rq2", blk, m)))
         for m in range(nrb):
             for n in range(H // 128):
-                node(deps(DecGemm(DEC_OUT, m, n, blk, 0, buf), ("dec_rq2", blk, m), ("dec_out", blk, m)))
+                node(deps(DecGemm(DEC_OUT, m, n, blk, 0, buf, x_row0), ("dec_rq2", blk, m), ("dec_out", blk, m)))
         for m in range(nrb):
             for r, n in parts(m):
-                node(deps(DecRowquant(r, n, DEC_X_NORM2, blk, e2), ("dec_out", blk, m), ("dec_rq3", blk, m)))
+                node(deps(DecRowquant(r, n, DEC_X_NORM2, blk, e2, x_row0), ("dec_out", blk, m), ("dec_rq3", blk, m)))
         for m in range(nrb):
             for n in range(2 * F // 128):
-                node(deps(DecGemm(DEC_W1, m, n, blk, 0, buf), ("dec_rq3", blk, m), ("dec_w1", blk, m)))
+                node(deps(DecGemm(DEC_W1, m, n, blk, 0, buf, x_row0), ("dec_rq3", blk, m), ("dec_w1", blk, m)))
         for m in range(nrb):
             for r, n in parts(m):
-                node(deps(DecRowquant(r, n, DEC_H, blk, 0), ("dec_w1", blk, m), ("dec_rq4", blk, m)))
+                node(deps(DecRowquant(r, n, DEC_H, blk, 0, x_row0), ("dec_w1", blk, m), ("dec_rq4", blk, m)))
         for m in range(nrb):
             for n in range(H // 128):
-                node(deps(DecGemm(DEC_W2, m, n, blk, 0, buf), ("dec_rq4", blk, m), ("dec_w2", blk, m)))
+                node(deps(DecGemm(DEC_W2, m, n, blk, 0, buf, x_row0), ("dec_rq4", blk, m), ("dec_w2", blk, m)))
     return Schedule(globs, nodes, DAG_Node(NoOp(), []))
 
 
 def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=ROWS_PER_OP, before=(), first_wait=None,
-                 mode="sim", costs=None, cost=None, start=None, slot_ready=None, slot_base=0, ext_slots=None):
-    """each SM's [n, 32] rows for `before` and the decoder blocks: blocks 0 and 1 scheduled, block 1 copied for the
-    rest; ext_slots {name: (id, count)} outside these instructions; returns the rows and the slots used"""
+                 mode="sim", costs=None, cost=None, start=None, slot_ready=None, slot_base=0, ext_slots=None,
+                 first_wait2=None, x_row0=0, out_slots=None):
+    """each SM's [n, 16] rows for `before` and the decoder blocks: blocks 0 and 1 scheduled, block 1 copied for the
+    rest; ext_slots {name: (id, count)} outside these instructions; returns the rows and the slots used. With
+    out_slots, fills it with each name's (id, count): block b's from block 0's plus b x out_slots["per_block"]"""
     sms = globs.sm_count()
     cost = cost or dec_cost(costs)
     sched = lambda first, n: decoder_schedule(globs, tiles, tokens, n, norm_eps, qk_eps, first_block=first,
-                                              rq_rows=rq_rows, first_wait=first_wait).get_linear_instructions()
+                                              rq_rows=rq_rows, first_wait=first_wait, first_wait2=first_wait2,
+                                              x_row0=x_row0).get_linear_instructions()
     part0 = list(before) + (sched(0, 1) if blocks else [])
     part1 = sched(1, 1) if blocks > 1 else []
     if mode == "rr":
@@ -147,6 +155,8 @@ def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=ROWS_PE
             counts[name] = counts.get(name, 0) + 1
     for name, (i, n) in (ext_slots or {}).items():
         slots[name], counts[name] = i, n
+    if out_slots is not None:
+        out_slots.update({name: (i, counts.get(name, 0)) for name, i in slots.items()}, per_block=nb)
     dev = globs.device
     ser = lambda q: torch.tensor([serialize_and_pad(i, slots, counts) for i in q] or [[0] * INTS_PER_INSTRUCTION], dtype=torch.int32,
                                  device=dev)[:len(q)]
