@@ -4,9 +4,8 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
 ### Performance Results
-![](img/cumulative_per_stage_ldmatrix.png)
-![](img/bubbles_with_nvbit.png)
-*Small variance between the two charts due to different testing runs*
+![](img/final_charts/attr_chart_singleblock.png)
+![](img/bubbles_final_768.png)
 
 
 ### Correctness Comparison
