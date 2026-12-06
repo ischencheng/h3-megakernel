@@ -399,7 +399,7 @@ def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     names = signal_names(instruction) + [None, None]
     wait2 = [slots.get(instruction.wait2, 0), counts.get(instruction.wait2, 0)]
     barrier_words = [slots.get(names[0], 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]
-    return serialized + [0] * num_padding + wait2 + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
+    return serialized + [0] * (num_padding - 1) + [instruction.step] + wait2 + [slots.get(names[1], 0)] + [0] * (SIGNAL_SLOT_WORD - SIGNAL_SLOT2_WORD - 1) + barrier_words
 
 
 def tensorize_instructions(

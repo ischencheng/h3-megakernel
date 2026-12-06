@@ -232,6 +232,7 @@ class Instruction:
     signal = None  # slot this instruction increments when it is done, or a list of two slots
     wait = None    # slot it waits on, until every instruction that signals it is done
     wait2 = None   # a second slot to wait on, or None
+    step = 0       # denoising step whose tables it reads (word 24); dit_block._patch_layer sets the blocks' own
 
     @classmethod
     def opcode(cls) -> int:

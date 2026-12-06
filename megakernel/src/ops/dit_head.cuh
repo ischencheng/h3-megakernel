@@ -102,8 +102,10 @@ struct DitHeadOp : megakernel::NoOp<config> {
             const int row_top = warp_row0 + lane / 4, row_bot = row_top + 8;
             const int S = g.x.rows();
             const long long stride = g.head_table.cols(); // [shift 5376 | 1 + scale 5376], fp32
-            const float *tab_top = g.head_table.raw_ptr + (row_top < S ? g.head_index.raw_ptr[row_top] : 0) * stride;
-            const float *tab_bot = g.head_table.raw_ptr + (row_bot < S ? g.head_index.raw_ptr[row_bot] : 0) * stride;
+            const int steps = g.adaln_table.depth() / (g.norm_weight_vec.rows() / 2); // adaln_table is [steps * blocks, ...]
+            const float *step_table = g.head_table.raw_ptr + (long long)s.instruction()[STEP_WORD] * (g.head_table.rows() / steps) * stride; // head_table is [steps * timesteps, ...]
+            const float *tab_top = step_table + (row_top < S ? g.head_index.raw_ptr[row_top] : 0) * stride;
+            const float *tab_bot = step_table + (row_bot < S ? g.head_index.raw_ptr[row_bot] : 0) * stride;
             const kittens::bf16 *w_hi = g.head_w.raw_ptr, *w_lo = g.head_w.raw_ptr + OUT * HIDDEN_DIM;
             const int twice = s.instruction()[3], promote = s.instruction()[4];
             const kittens::bf16 *nw = g.head_norm.raw_ptr;

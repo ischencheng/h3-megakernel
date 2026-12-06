@@ -179,6 +179,7 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
     for c in range(ctiles):
         ins = DitHead(c, f32_bits(head.eps), head.twice, int(head.scale.dtype != torch.bfloat16))
         ins.wait, ins.signal = ("prev_fc2", c), ("head_all",)
+        ins.step = g.num_layers // (g.norm_weight_vec.shape[0] // 2) - 1  # the last step's head table
         before.append(ins)
     for m in range((rows + 127) // 128):
         ins = DecInput(128 * m)
