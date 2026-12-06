@@ -110,6 +110,8 @@ struct globals_t {
     using dec_rows_t = kittens::gl<float, 1, 1, -1, DEC_HIDDEN>; // [rows, 2048] fp32 residual stream
     using dec_table_t = kittens::gl<float, 1, 1, -1, -1>; // [entries, columns]
     using dec_vec_t = kittens::gl<float, 1, 1, 1, -1>; // per row or per channel
+    using step_w_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_VIDEO_LATENT_CHANNELS, kittens::st_bf<64, 32>>; // [2 x 5376, 96]
+    using step_aw_t = kittens::gl<kittens::bf16, 1, 1, -1, H3_AUDIO_LATENT_CHANNELS, kittens::st_bf<64, 32>>; // [2 x 5376, 32]
     using dec_heads_t = kittens::gl<kittens::half, -1, -1, DEC_HEADS, DEC_HEAD_DIM,
                                     kittens::tma::descriptor<kittens::st_hf<128, DEC_HEAD_DIM>, 1>,
                                     kittens::tma::descriptor<kittens::st_hf<64, DEC_HEAD_DIM>, 1>,
@@ -208,13 +210,13 @@ struct globals_t {
     dec_rows_t din_reg;      // [5, 2048] the register tokens, then the cls token (zeros)
 
     // DIT_STEP: the latents live here for the whole launch, and each step's x is made from them
-    dec_table_t step_lat_v;  // [video tokens, 96] fp32 video latents, updated in place each step
-    dec_table_t step_lat_a;  // [audio tokens, 32] fp32 audio latents, updated in place each step
+    dec_table_t step_lat;    // [rows, 96] fp32 latents per compact row, updated in place each step: a video row's 96,
+                             // an audio row's 32 in columns 0-31; zero elsewhere
     hidden_col_t step_text;  // [text tokens, 5376] bf16 _refined_text rows, put back into x every step
-    token_index_t step_src;  // [S] per compact row: video token i, audio token n_video + j, text n_video + n_audio + k, -1 pad
-    hidden_col_t step_w;     // [2 x 96, 5376] proj_in's fp32 weight transposed, as bf16 high halves, then low halves
+    token_index_t step_src;  // [rows] per compact row: its row of step_text, -2 video, -3 audio, -1 pad
+    step_w_t step_w;         // [2 x 5376, 96] proj_in's fp32 weight as bf16 high halves, then low halves
     dec_vec_t step_b;        // [5376] proj_in bias, fp32
-    hidden_col_t step_aw;    // [2 x 32, 5376] audio_proj_in's fp32 weight transposed, high halves, then low halves
+    step_aw_t step_aw;       // [2 x 5376, 32] audio_proj_in's fp32 weight as bf16 high halves, then low halves
     dec_vec_t step_ab;       // [5376] audio_proj_in bias, fp32
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the

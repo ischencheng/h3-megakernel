@@ -122,13 +122,12 @@ DUMMIES = {
     "din_conv": ((24, 25), torch.float32),
     "din_proj": ((2048, 25), torch.float32),
     "din_reg": ((5, 2048), torch.float32),
-    "step_lat_v": ((1, 96), torch.float32),
-    "step_lat_a": ((1, 32), torch.float32),
+    "step_lat": ((128, 96), torch.float32),
     "step_text": ((1, H), torch.bfloat16),
     "step_src": ((128,), torch.int32),
-    "step_w": ((2 * 96, H), torch.bfloat16),
+    "step_w": ((2 * H, 96), torch.bfloat16),
     "step_b": ((H,), torch.float32),
-    "step_aw": ((2 * 32, H), torch.bfloat16),
+    "step_aw": ((2 * H, 32), torch.bfloat16),
     "step_ab": ((H,), torch.float32),
 }
 
@@ -224,8 +223,7 @@ class H3Globals(BaseGlobals):
     din_conv: Tensor | None = None
     din_proj: Tensor | None = None
     din_reg: Tensor | None = None
-    step_lat_v: Tensor | None = None
-    step_lat_a: Tensor | None = None
+    step_lat: Tensor | None = None
     step_text: Tensor | None = None
     step_src: Tensor | None = None
     step_w: Tensor | None = None

@@ -147,17 +147,15 @@ def step_reference(lat: torch.Tensor, vel: torch.Tensor, t: float, sigma: float,
     return ratio * lat + (1.0 - ratio) * denoised
 
 
-def embed_reference(lat_v, lat_a, text, src, w, b, aw, ab, rows: int) -> torch.Tensor:
+def embed_reference(lat, text, src, w, b, aw, ab) -> torch.Tensor:
     """x [rows, 5376] bf16 as FastVideo builds it from the latents: proj_in on video rows, audio_proj_in on audio rows,
-    the text rows as they are, zeros on pad rows; src as DitStep's step_src"""
-    x = torch.zeros(rows, H, dtype=torch.bfloat16, device=lat_v.device)
+    the text rows as they are, zeros on pad rows; lat and src as DitStep's step_lat and step_src"""
+    x = torch.zeros(lat.shape[0], H, dtype=torch.bfloat16, device=lat.device)
     src = src.long()
-    nv, na = lat_v.shape[0], lat_a.shape[0]
-    for lo, hi, value in ((0, nv, lambda i: torch.nn.functional.linear(lat_v[i], w, b)),
-                          (nv, nv + na, lambda i: torch.nn.functional.linear(lat_a[i - nv], aw, ab)),
-                          (nv + na, nv + na + text.shape[0], lambda i: text[i - nv - na])):
-        r = ((src >= lo) & (src < hi)).nonzero().squeeze(1)
-        x[r] = value(src[r]).to(torch.bfloat16)
+    v, a, t = (src == -2).nonzero().squeeze(1), (src == -3).nonzero().squeeze(1), (src >= 0).nonzero().squeeze(1)
+    x[v] = torch.nn.functional.linear(lat[v], w, b).to(torch.bfloat16)
+    x[a] = torch.nn.functional.linear(lat[a, :AUDIO], aw, ab).to(torch.bfloat16)
+    x[t] = text[src[t]]
     return x
 
 
