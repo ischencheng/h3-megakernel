@@ -87,7 +87,11 @@ def main():
     parser.add_argument("--profile-block", action="store_true",
                         help="dit_swap.py: block 0 of the second step inside cudaProfilerStart/Stop, and the megakernel's "
                              "per-SM timings of it")
+    parser.add_argument("--timeline", action="store_true",
+                        help="final_mk.py: record every instruction's timings in arm final's launch, to final_timeline.pt")
     args = parser.parse_args()
+    if args.timeline:
+        os.environ["H3MK_FINAL_TIMELINE"] = "1"
     if args.no_checks:
         os.environ["H3MK_VAE_CHECK"] = "0"
     if args.profile_block:

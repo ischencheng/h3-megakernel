@@ -75,7 +75,7 @@ class DitSwap:
     def build(self, meta, inputs, **layers_kw):
         assert meta.exempt and not meta.dense_layers and not meta.pad_tokens
         shared = {k: v for k, v in inputs.items() if k != "adaln_table"}
-        self.g = build_layers(timings=False, **layers_kw, models=[
+        self.g = build_layers(**{"timings": False, **layers_kw}, models=[
             DitBlockModel(linears={**{n: linear(getattr(b.attn, n)) for n in ("to_q", "to_k", "to_v", "to_gate_compress", "to_out")},
                                    "fc_in": linear(b.ff.fc_in), "fc_out": linear(b.ff.fc_out)},
                           norm1=b.norm1.weight.to(bf16), norm2=b.norm2.weight.to(bf16),

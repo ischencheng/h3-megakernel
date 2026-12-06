@@ -16,6 +16,7 @@ struct default_config {
 
     // Timing info
     static constexpr int TIMING_WIDTH = 128;
+    static constexpr int TIMING_STORE_WIDTH = 48; // slots 0-47 reach g.timings: what the timelines read (11-26 consumer warps, 45 inputs ready)
     using timing_t = int[TIMING_WIDTH];
 
     // How many semaphores are available for dynamic use?
@@ -63,7 +64,7 @@ struct default_config {
 template <typename config>
 using instruction_layout = kittens::gl<int, 1, -1, -1, config::INSTRUCTION_WIDTH>;
 template <typename config>
-using timing_layout = kittens::gl<int, 1, -1, -1, config::TIMING_WIDTH>;
+using timing_layout = kittens::gl<int, 1, -1, -1, config::TIMING_STORE_WIDTH>;
 
 template <typename config> void print_config() {
     std::cout << "---------------- CONFIG INFO ----------------" << std::endl;

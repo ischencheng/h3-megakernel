@@ -1,14 +1,15 @@
 # module for final combination of all 8 denoising steps and the video decoder into the Hazy framework: arm final runs
 # a request's whole DiT (every step's DIT_STEP, 50 blocks and head) and the video decoder in one megakernel launch
-# (megakernel/results/one-launch-plan.md). FastVideo's loop still calls the model once per step: the first call
-# launches, and every call hands back that step's velocities from the launch, so FastVideo's own scheduler (bit for bit
-# the launch's) moves its latents and its audio decoder gets them; the decode calls take the launch's decoder rows
+# (megakernel/results/one-launch-plan.md). It replaces FastVideo's denoising stage: one launch, then the final latents
+# for FastVideo's video and audio decoding stages; the decode calls take the launch's decoder rows
 import functools
+import os
 import time
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from fastvideo.forward_context import get_forward_context
+from fastvideo.forward_context import get_forward_context, set_forward_context
 from fastvideo.models.dits import minimax_h3
 from fastvideo.pipelines.basic.minimax_h3.stages import minimax_h3_denoising as denoising
 
@@ -44,8 +45,9 @@ class FinalMk(full_swap.FullSwap):
         self.ref_tables, self.indices = [], []  # per warmup step: FastVideo's (adaln, head) tables, timestep_indices
         self.first = {}  # the warmup's step 0: the model's arguments, block 0's inputs and attention metadata
         self.sched = None  # the warmup's video and audio schedules: (timesteps, sigmas, stochastic)
-        self.final_checks = []
         self.vae.check_blocks = ()  # vae_swap's block checks would run on Rows
+        self.timeline = os.environ.get("H3MK_FINAL_TIMELINE") == "1"  # fastvideo_capacity.py --timeline
+        self.timeline_saved = False
         final = self
         model_forward = minimax_h3.MiniMaxH3Transformer3DModel.forward  # dit_swap's wrapper
 
@@ -53,8 +55,6 @@ class FinalMk(full_swap.FullSwap):
         def model(module, *args, **kwargs):
             final.transformer = module
             step = get_forward_context().current_timestep
-            if final.arm == "final" and final.ready:
-                return final.velocities(module, step, kwargs)
             if final.arm == "fastvideo" and not final.ready:
                 if step == 0:
                     final.ref_tables, final.first, final.indices = [], {"kwargs": dict(kwargs)}, []
@@ -66,6 +66,8 @@ class FinalMk(full_swap.FullSwap):
 
         @functools.wraps(stage_forward)
         def stage(module, batch, args):
+            if final.arm == "final" and final.ready:
+                return final.denoise(batch)
             out = stage_forward(module, batch, args)
             if final.arm == "fastvideo" and not final.ready:  # the schedules the warmup's steps ran on
                 final.sched = [(s.timesteps.float().clone(), s.sigmas.float().clone(), bool(s._stochastic_sampling))
@@ -84,7 +86,27 @@ class FinalMk(full_swap.FullSwap):
         self.vae.set_arm(ARMS[arm][1])
 
     def report(self):
-        return {**super().report(), "arm": self.arm, "final_checks": self.final_checks}
+        if self.arm == "final" and self.timeline and not self.timeline_saved and self.dit.events:
+            self.save_timeline()
+        return {**super().report(), "arm": self.arm}
+
+    @torch.no_grad()
+    def save_timeline(self):
+        """arm final's launch per SM and instruction: opcode, step, consumer start (cycles since the SM's start, 32 bits,
+        wrapping), duration and wait for inputs (cycles), for megakernel/src/tests/final_timeline.py"""
+        torch.cuda.synchronize()
+        g, (start_ev, end_ev) = self.dit.g, self.dit.events[-1]
+        ins, t = g.instructions, g.timings
+        s0 = t[..., 11]  # int32 differences wrap the same way the clocks do
+        start = s0 + (t[..., 11:27:2] - s0[..., None]).amin(-1)  # the consumer warps' first start and last end
+        dur = s0 + (t[..., 12:28:2] - s0[..., None]).amax(-1) - start
+        wait = torch.where(t[..., 45] != 0, t[..., 45] - start, 0).clamp(min=0)  # inputs ready (slot 45), if it waited
+        out = Path(os.environ.get("OUT_DIR", "out")) / "final_timeline.pt"
+        torch.save({"opcode": ins[..., 0].to(torch.uint8).cpu(), "step": (ins[..., 9] >> 16).to(torch.uint8).cpu(),
+                    "start": start.cpu(), "dur": dur.cpu(), "wait": wait.cpu(), "lens": list(g.sm_lens),
+                    "launch_ms": start_ev.elapsed_time(end_ev), "steps": self.steps}, out)
+        self.timeline_saved = True
+        print(f"final mk: timeline of {sum(g.sm_lens)} instructions in {out}", flush=True)
 
     # the warmup runs FastVideo's blocks; block 0 keeps each step's tables, and step 0's inputs for the build
     @torch.no_grad()
@@ -97,32 +119,36 @@ class FinalMk(full_swap.FullSwap):
                                   shape=tuple(ctx.forward_batch.raw_latent_shape))
         return dit_swap._BLOCK(module, x, temb, adaln_indices, rotary_emb, seq_len)
 
-    # arm final: step 0 launches the whole request; every step returns its velocities from the launch
+    # arm final: the whole denoising stage as one launch
     @torch.no_grad()
-    def velocities(self, module, step, kw):
-        g = self.dit.g
-        R = g.x.shape[0]
-        if step == 0:  # this request's starting latents and text rows
-            g.step_lat.zero_()
-            g.step_lat[self.video_rows] = kw["hidden_states"][0].float()
-            g.step_lat[self.audio_rows, :AUDIO] = kw["audio_hidden_states"][0].float()
-            text = module._refined_text(kw["encoder_hidden_states"], text_attn_metadata=kw.get("text_attn_metadata"))
-            g.step_text.copy_(text[0])
-            self.rows_next = 0
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            self.dit.mk.h3(*g.args(), stream=torch.cuda.current_stream())
-            end.record()
-            self.dit.events.append((start, end))
-        elif step == self.steps - 1:  # FastVideo's latents at the last step, from our velocities, against the launch's
-            row = {"video_latents_max_err": (g.step_lat[self.video_rows] - kw["hidden_states"][0].float()).abs().max().item(),
-                   "audio_latents_max_err": (g.step_lat[self.audio_rows, :AUDIO] - kw["audio_hidden_states"][0].float())
-                   .abs().max().item()}
-            self.final_checks.append(row)
-            print("final check", row, flush=True)
-        v = g.head_v[step * R:(step + 1) * R].index_select(0, self.video_rows)[None]
-        a = g.head_a[step * R:(step + 1) * R].index_select(0, self.audio_rows)[None]
-        return v, a
+    def denoise(self, batch):
+        """this request's starting latents and text rows into the launch, the launch, then the final latents as
+        FastVideo's last scheduler step leaves them: sigma_next = 0, so x0 = x + (1 - t) v, from the launch's latents at
+        the last step and its last velocity; and the stage's other outputs"""
+        g, tr = self.dit.g, self.transformer
+        R, last, dev = g.x.shape[0], self.steps - 1, g.x.device
+        g.step_lat.zero_()
+        g.step_lat[self.video_rows] = batch.latents.to(dev).float()
+        g.step_lat[self.audio_rows, :AUDIO] = batch.audio_latents.to(dev).float()
+        with set_forward_context(current_timestep=0, attn_metadata=self.first["meta"], forward_batch=batch):
+            text = tr._refined_text(batch.prompt_embeds[0].to(dev),
+                                    text_attn_metadata=self.first["kwargs"].get("text_attn_metadata"))
+        g.step_text.copy_(text[0])
+        self.rows_next = 0
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        self.dit.mk.h3(*g.args(), stream=torch.cuda.current_stream())
+        end.record()
+        self.dit.events.append((start, end))
+
+        (v_t, _, _), (a_t, _, _) = self.sched
+        out = slice(last * R, (last + 1) * R)  # the last step's velocities
+        x_v, x_a = g.step_lat.index_select(0, self.video_rows), g.step_lat[:, :AUDIO].index_select(0, self.audio_rows)
+        v, a = g.head_v[out].index_select(0, self.video_rows), g.head_a[out].index_select(0, self.audio_rows)
+        batch.latents = (x_v + (1 - v_t[-1]) * v).to(batch.latents.dtype)
+        batch.audio_latents = (x_a + (1 - a_t[-1]) * a).to(batch.audio_latents.dtype)
+        batch.timesteps, batch.step_index, batch.timestep = v_t, last, v_t[-1]
+        return batch
 
     # decode calls: the warmup builds the launch after its first; an arm final request reads the launch's rows
     def decode_clip(self, module, z):
@@ -231,8 +257,8 @@ class FinalMk(full_swap.FullSwap):
         _, tiles, tokens = decoder_index_maps(din.latent_shape, fake, vae_swap._DECODE_CLIP)
         cos, sin = one_launch.OneLaunch.rope(self, dec, fake, tokens)
         weights = {**self.vae.mk.weights, "dec_cos": cos.repeat(tiles, 1), "dec_sin": sin.repeat(tiles, 1)}
-        append_decoder(g, head, din, weights, self.vae.mk.eps, len(dec.transformer_blocks), timings=False, vae=fake,
-                       decode_clip=vae_swap._DECODE_CLIP, keep_blocks=False)
+        append_decoder(g, head, din, weights, self.vae.mk.eps, len(dec.transformer_blocks), vae=fake,
+                       decode_clip=vae_swap._DECODE_CLIP, keep_blocks=False, timings=self.timeline)
         mem("after append_decoder")
 
         # DIT_STEP's inputs (the latents are this request's, set again by each request), every step's tables
