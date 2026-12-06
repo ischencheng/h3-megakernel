@@ -301,8 +301,10 @@ struct GemmT : megakernel::NoOp<config> {
                 if (row >= g.x.rows()) return; // pad rows past S
                 const int t = g.adaln_index.raw_ptr[row];
                 const int gate_off = s.instruction()[4]; // gate_msa (2H) for GEMM_OUT, gate_mlp (5H) for FC2
-                const kittens::bf16 *gate = g.adaln_table.raw_ptr + ((long long)s.instruction()[LAYER_WORD] * g.adaln_table.rows() + t) *
-                                            g.adaln_table.cols() + gate_off + col0 + 2 * tid; // this layer's table
+                const long long table_layer = (long long)s.instruction()[STEP_WORD] * (g.norm_weight_vec.rows() / 2) +
+                                              s.instruction()[LAYER_WORD]; // adaln_table is [steps * blocks, ...], 2 norm rows per block
+                const kittens::bf16 *gate = g.adaln_table.raw_ptr + (table_layer * g.adaln_table.rows() + t) *
+                                            g.adaln_table.cols() + gate_off + col0 + 2 * tid; // this step's and layer's table
                 kittens::bf16 *x = g.x.raw_ptr + (long long)row * HIDDEN_DIM + col0 + 2 * tid;
                 #pragma unroll
                 for (int c = 0; c < 2; c++) { // 8 column pairs at a time: their loads in flight together, registers bounded
