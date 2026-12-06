@@ -53,6 +53,10 @@ Once we have video and audio latents, what remains is converting them into an ac
 
 ## Hazy Megakernel Framework
 
+This is the meat of our optimization and engineering effort. In measuring our performance, we benchmarked against [FastVideo](https://github.com/hao-ai-lab/FastVideo), which offers the architecture specifically for the NVFP4 quantized checkpoint we are interested in. Due to the quality tradeoffs of this model, there has been very little work at further optimizing for this size, but we believe at this size there is significant room to make further improvement gains via overlapping and cutting down on kernel overhead, and thus this is a new contribution to the field.
+
+Hazy research provides us with a runtime and framework which launches a single CUDA kernel with the same number of blocks as SMs on the GPU. Before launching this kernel, Hazy provides some Python scripts which allow for divvying up a set of instructions onto each of these SMs and putting them in a spot in global memory reserved for each SM to use. Then, once the kernel has launched, no further launches are required as the individual SMs run their block which simply runs each instruction in order. The Hazy runtime specifies that two instructions are loaded into shared memory at once, so that overlapping between consecutive instructions is seemless (globals can be loaded into shared memory for the following instruction while GPU computation for the previous instruction is still occuring, this is key to overlapping speedup gains we observe in the performance section).
+
 ### Compiler
 scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
 
