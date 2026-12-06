@@ -15,6 +15,7 @@ from instructions import (
     NoOp,
 )
 
+STEP_WORD = 24  # which denoising step's tables to use, 0 here, set by dit_block.build_layers; must match h3.cuh
 WAIT2_SLOT_WORD = 25  # words 25-26: a second slot to wait on and its count, 0 for none; must match h3.cuh
 SIGNAL_SLOT2_WORD = 27  # a second signal slot, 0 for none; must match h3.cuh
 LAYER_WORD = 28  # 0 here, set by dit_block.build_layers
@@ -394,7 +395,7 @@ def signal_names(ins: Instruction) -> list:
 def serialize_and_pad(instruction: Instruction, slots: dict, counts: dict):
     serialized = instruction.serialize()
     num_padding = WAIT2_SLOT_WORD - len(serialized)
-    assert num_padding >= 0, f"{instruction} needs {len(serialized)} words, {WAIT2_SLOT_WORD} are free"
+    assert len(serialized) <= STEP_WORD, f"{instruction} needs {len(serialized)} words, {STEP_WORD} are free"
     names = signal_names(instruction) + [None, None]
     wait2 = [slots.get(instruction.wait2, 0), counts.get(instruction.wait2, 0)]
     barrier_words = [slots.get(names[0], 0), slots.get(instruction.wait, 0), counts.get(instruction.wait, 0)]

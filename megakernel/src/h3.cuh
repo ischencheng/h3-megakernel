@@ -220,6 +220,7 @@ __device__ inline void fence_reads_before_tma() {
 // g.barriers[slot] counts the finished instructions that signal that slot. Python (scheduler.tensorize_instructions)
 // picks the slots and writes them into the last three instruction words
 
+#define STEP_WORD 24 // which denoising step's AdaLN and head tables to use
 #define WAIT2_SLOT_WORD 25 // a second slot to wait on, e.g. the layer before's last readers of a buffer
 #define WAIT2_COUNT_WORD 26 // 0 = no second wait
 #define SIGNAL_SLOT2_WORD 27 // a second slot to increment, for output that two waiters' slots cover; 0 = none
