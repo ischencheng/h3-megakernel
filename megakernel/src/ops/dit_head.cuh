@@ -1,4 +1,5 @@
 // DiT head on 128 rows of x: rmsnorm, shift and scale, proj_out + bias into head_v, in FastVideo's dtypes;
+// on tiles with audio rows (instruction word 5) also audio_proj_out + bias into head_a;
 // the fp32 proj_out runs on bf16 mma with each operand split into high and low halves
 #pragma once
 #include "../h3.cuh"
@@ -7,6 +8,7 @@ struct DitHeadOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_DIT_HEAD;
     static constexpr int INPUT_PAGES = config::NUM_PAGES - 1; // x chunks; the last page is not used
     static constexpr int OUT = H3_PATCH_DIM; // 96 = 24 latent channels x 1 x 2 x 2
+    static constexpr int AUDIO_OUT = H3_AUDIO_LATENT_CHANNELS; // 32
 
     struct controller {
         template <typename globals>
@@ -107,12 +109,15 @@ struct DitHeadOp : megakernel::NoOp<config> {
             const float *tab_top = step_table + (row_top < S ? g.head_index.raw_ptr[row_top] : 0) * stride;
             const float *tab_bot = step_table + (row_bot < S ? g.head_index.raw_ptr[row_bot] : 0) * stride;
             const kittens::bf16 *w_hi = g.head_w.raw_ptr, *w_lo = g.head_w.raw_ptr + OUT * HIDDEN_DIM;
-            const int twice = s.instruction()[3], promote = s.instruction()[4];
+            const int twice = s.instruction()[3], promote = s.instruction()[4], audio = s.instruction()[5];
+            const kittens::bf16 *aw_hi = g.head_aw.raw_ptr, *aw_lo = g.head_aw.raw_ptr + AUDIO_OUT * HIDDEN_DIM;
             const kittens::bf16 *nw = g.head_norm.raw_ptr;
 
             kittens::rt_fl<16, 32> acc[3]; // output columns 0-31, 32-63, 64-95
             #pragma unroll
             for (int p = 0; p < 3; ++p) kittens::warp::zero(acc[p]);
+            kittens::rt_fl<16, 32> acc_a; // audio output columns 0-31
+            kittens::warp::zero(acc_a);
             for (; i < 2 * NUM_CHUNKS; ++i) { // pass 2: normalize, modulate, multiply by proj_out
                 const int slot = i % INPUT_PAGES, page_id = s.pid(slot);
                 kittens::wait(s.semaphores()[slot], (i / INPUT_PAGES) & 1);
@@ -152,6 +157,14 @@ struct DitHeadOp : megakernel::NoOp<config> {
                     load_w(b, w_lo, 32 * p, col0);
                     kittens::warp::mma_ABt(acc[p], a_hi, b, acc[p]);
                 }
+                if (audio) { // the same three products against audio_proj_out
+                    kittens::rt_bf<32, 64> b;
+                    load_w(b, aw_hi, 0, col0);
+                    kittens::warp::mma_ABt(acc_a, a_hi, b, acc_a);
+                    kittens::warp::mma_ABt(acc_a, a_lo, b, acc_a);
+                    load_w(b, aw_lo, 0, col0);
+                    kittens::warp::mma_ABt(acc_a, a_hi, b, acc_a);
+                }
             }
 
             // + bias in fp32, straight to head_v
@@ -167,6 +180,20 @@ struct DitHeadOp : megakernel::NoOp<config> {
                         const float2 v = acc[p].tiles[0][j].data[k];
                         *reinterpret_cast<float2 *>(g.head_v.raw_ptr + (long long)row * OUT + c) =
                             make_float2(v.x + g.head_b.raw_ptr[c], v.y + g.head_b.raw_ptr[c + 1]);
+                    }
+                }
+            }
+            if (audio) { // + bias in fp32, straight to head_a
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int row = (k & 1) ? row_bot : row_top;
+                        const int c = 16 * j + 2 * (lane % 4) + (k >= 2 ? 8 : 0);
+                        if (row >= S) continue;
+                        const float2 v = acc_a.tiles[0][j].data[k];
+                        *reinterpret_cast<float2 *>(g.head_a.raw_ptr + (long long)row * AUDIO_OUT + c) =
+                            make_float2(v.x + g.head_ab.raw_ptr[c], v.y + g.head_ab.raw_ptr[c + 1]);
                     }
                 }
             }

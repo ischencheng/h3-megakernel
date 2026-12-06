@@ -196,6 +196,9 @@ struct globals_t {
     hidden_col_t head_w;     // [2 x 96, 5376] proj_out's fp32 weight as bf16 high halves, then low halves
     dec_vec_t head_b;        // [96] proj_out bias, fp32
     dec_table_t head_v;      // [S, 96] fp32 velocity of each compact row
+    hidden_col_t head_aw;    // [2 x 32, 5376] audio_proj_out's fp32 weight as bf16 high halves, then low halves
+    dec_vec_t head_ab;       // [32] audio_proj_out bias, fp32
+    dec_table_t head_a;      // [S, 32] fp32 audio velocity of each compact row, written on tiles with DitHead.audio
     int_table_t din_vidx, din_lidx; // [decoder rows, 24] element of head_v / din_latents each channel reads
     dec_table_t din_latents; // [video rows, 96] x_t, the latents the last step starts from
     dec_vec_t din_params;    // [49] the last step's 1 - t (x0 = x + (1 - t) v), then latents_mean, latents_std

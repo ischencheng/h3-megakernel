@@ -112,6 +112,9 @@ DUMMIES = {
     "head_w": ((2 * 96, H), torch.bfloat16),
     "head_b": ((96,), torch.float32),
     "head_v": ((128, 96), torch.float32),
+    "head_aw": ((2 * 32, H), torch.bfloat16),
+    "head_ab": ((32,), torch.float32),
+    "head_a": ((128, 32), torch.float32),
     "din_vidx": ((128, 24), torch.int32),
     "din_lidx": ((128, 24), torch.int32),
     "din_latents": ((1, 96), torch.float32),
@@ -203,6 +206,9 @@ class H3Globals(BaseGlobals):
     head_w: Tensor | None = None
     head_b: Tensor | None = None
     head_v: Tensor | None = None
+    head_aw: Tensor | None = None
+    head_ab: Tensor | None = None
+    head_a: Tensor | None = None
     din_vidx: Tensor | None = None
     din_lidx: Tensor | None = None
     din_latents: Tensor | None = None
@@ -622,6 +628,7 @@ class DitHead(Instruction):
     eps: int       # s.instruction()[2]: norm_out eps as float32 bits
     twice: int = 0  # s.instruction()[3]: 1 = RMSNorm rounds to bf16 before its weight too (torch's composite rms_norm)
     promote: int = 1  # s.instruction()[4]: 1 = x * (1 + scale) + shift in fp32 (the table is fp16 or fp32), 0 = in bf16
+    audio: int = 0    # s.instruction()[5]: 1 = the tile has audio rows, so audio_proj_out into head_a too
 
     @classmethod
     def opcode(cls) -> int:

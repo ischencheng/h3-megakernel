@@ -12,7 +12,7 @@ from dit_block import DitBlockModel, build_layers
 from instructions import DecInput, DitHead
 from scheduler import set_queues
 
-H, C, PATCH, DEC_H = 5376, 24, 96, 2048
+H, C, PATCH, AUDIO, DEC_H = 5376, 24, 96, 32, 2048
 HEAD_COST, INPUT_COST = 0.3, 0.05  # ms per DIT_HEAD and DEC_INPUT instruction, for simulate_assign
 
 
@@ -31,6 +31,8 @@ class Head:
     b: torch.Tensor      # [96] fp32 proj_out bias
     eps: float = 1e-5
     twice: int = 0       # 1 if torch's rms_norm here rounds to bf16 before the weight too (DitHead.twice)
+    aw: torch.Tensor | None = None  # [32, 5376] fp32 audio_proj_out weight, None: no audio head
+    ab: torch.Tensor | None = None  # [32] fp32 audio_proj_out bias
 
 
 @dataclass
@@ -134,6 +136,12 @@ def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
     g.head_w = torch.cat([w_hi, (w - w_hi.float()).bfloat16()]).contiguous()
     g.head_b = head.b.detach().float().clone()
     g.head_v = torch.zeros(rows, PATCH, device=dev)
+    if head.aw is not None:  # audio_proj_out split the same way, for the tiles with audio rows
+        aw = head.aw.detach().float()
+        aw_hi = aw.bfloat16()
+        g.head_aw = torch.cat([aw_hi, (aw - aw_hi.float()).bfloat16()]).contiguous()
+        g.head_ab = head.ab.detach().float().clone()
+    g.head_a = torch.zeros(rows, AUDIO, device=dev)
     # the latent row index (token n, element k) -> compact row of token n, element k
     lidx = vidx.clamp(min=0)
     token, elem = lidx // PATCH, lidx % PATCH
