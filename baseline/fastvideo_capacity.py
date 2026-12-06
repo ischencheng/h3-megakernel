@@ -92,8 +92,9 @@ def main():
     parser.add_argument("--timing-width", type=int, default=48, choices=(16, 48),
                         help="timing slots the megakernel stores per instruction: 48 for the bubble charts, 16 for a "
                              "whole launch's timeline (--timeline) where 48 would not fit")
-    parser.add_argument("--dit-mode", default="sim", choices=("sim", "rr"),
-                        help="dit_swap.py: SM queues by simulated finish times (sim) or round robin (rr)")
+    parser.add_argument("--dit-mode", default="sim", choices=("sim", "rr", "serial"),
+                        help="dit_swap.py: SM queues by simulated finish times (sim), round robin (rr), or round robin with each "
+                             "op waiting for the whole op before it (serial)")
     parser.add_argument("--dec-waves", type=int, default=2,
                         help="final_mk.py: the video decoder runs on this many waves of tiles, reusing one wave's buffers")
     args = parser.parse_args()

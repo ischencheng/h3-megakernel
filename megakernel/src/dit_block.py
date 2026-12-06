@@ -232,7 +232,7 @@ class DitBlock(ScheduleBuilder):
 
     @classmethod
     def make_dag(cls, globs: DitBlockGlobals, stop_after_op: str | None = None, layer_limit: int | None = None,
-                 overlap: bool = True, layered: bool = False):
+                 overlap: bool = True, layered: bool = False, serial: bool = False):
         """nodes in dependency order; overlap: waits per head group and per row instead of whole stages;
         layered: the first instructions also wait on the block before (build_layers)"""
         assert layer_limit is None, "one block only"
@@ -304,6 +304,11 @@ class DitBlock(ScheduleBuilder):
                      for c in ctiles for n in range(H // GEMM_BN)]),
         ]
         names = [name for name, _ in stages]
+        if serial:  # every op waits for the whole op before it, on all SMs: no overlap between ops
+            keep = {"sparse": [("sparse_all",)], "fc2": None}  # slots build_layers looks up; fc2's ("block",) ends the op
+            stages = [(name, [(ins, ("op", names[i - 1]) if i else ("prev_block",) if layered else None,
+                               sig if keep.get(name, 0) is None else [("op", name)] + keep.get(name, []))
+                              for ins, _, sig in instructions]) for i, (name, instructions) in enumerate(stages)]
         assert stop_after_op is None or stop_after_op in names, f"stop_after_op must be one of {names}"
 
         nodes, producers = [], {None: []}  # producers dict slot : nodes signalling slot
@@ -345,10 +350,11 @@ def dit_cost(costs: dict | None = None, ref_keys: int = 1):
 def layer_queues(globs: DitBlockGlobals, mode: str = "sim", overlap: bool = True, costs: dict | None = None):
     """SM queues of block 0 and of a later block, block 0's instructions and where each simulation ended;
     mode "sim": simulate_assign, the later block starting from block 0's end; "rr": round robin"""
-    first = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap)[0]]
-    later = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap, layered=True)[0]]
+    serial = mode == "serial"  # round robin, each op waiting for the whole op before it
+    first = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap, serial=serial)[0]]
+    later = [n.instruction for n in DitBlock.make_dag(globs, overlap=overlap, layered=True, serial=serial)[0]]
     sms = globs.sm_count()
-    if mode == "rr":
+    if mode in ("rr", "serial"):
         return round_robin_assign_to_sms(first, sms), round_robin_assign_to_sms(later, sms), first, (None, None)
     cost = dit_cost(costs, min(i.num_blocks for i in first if isinstance(i, AttnSparse)))  # rows that are not dense cost DIT_COSTS[8]
     q0, end = simulate_assign(first, sms, cost)

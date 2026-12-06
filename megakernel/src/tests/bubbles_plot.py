@@ -138,13 +138,12 @@ def panel(ax, strip, grid, span_us, title, total_ms, note):
     shown = grid.shape[1] // 1800 * 1800 * US / 1e3  # to_rgb_image keeps whole groups of columns: their time, in ms
     ax.imshow(to_rgb_image(grid, 1800), aspect="auto", interpolation="nearest", extent=(0, shown, SMS, 0))
     ax.set_yticks([0, 47, 94, 141, 187])
-    ax.set_ylabel("SM", color=MUTED)
+    ax.set_ylabel("SM", color=INK)
     strip.set_title(title, loc="left", fontsize=12, color=INK, fontweight="bold", pad=4)
-    strip.set_title(note, loc="right", fontsize=9.5, color=MUTED, pad=4)
     ax.axvline(total_ms, color=INK, lw=1)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
-    ax.tick_params(colors=MUTED, labelsize=9)
+    ax.tick_params(colors=INK, labelsize=9)
 
 
 def stage_strip(ax, spans, xmax):
@@ -180,7 +179,7 @@ def main():
     attn = None if ours_only else fv[fv_stages([t["Name"] for t in csv.DictReader(open(
         RES / "bubbles-nsys-1222" / "request_cuda_gpu_trace.csv")) if t["GrdX"]])[1]]
     legend = [Patch(color=c, label=n) for c, n in zip(COLORS, STAGES)] + [
-        Patch(color=OTHER, label="adaLN / layout glue"), Patch(facecolor=IDLE, edgecolor=MUTED, label="idle (bubble)")]
+        Patch(color=OTHER, label="Tile layout overhead"), Patch(facecolor=IDLE, edgecolor=MUTED, label="idle (bubble)")]
 
     figures = [("bubbles_fastvideo", [0]), ("bubbles_megakernel", [1]), ("bubbles", [0, 1])]
     for name, pairs in figures[1:2] if ours_only else figures:
@@ -194,7 +193,7 @@ def main():
             strip, ax = axes[3 * k], axes[3 * k + 1]
             if which == 0:
                 stage_strip(strip, [(s / 1e3, (s + dur) / 1e3, st) for s, dur, st, _ in fv], xmax)
-                panel(ax, strip, fv_grid, xmax * 1e3, f"FastVideo: {len(fv)} kernels, {fv_span / 1e3:.1f} ms", fv_span / 1e3,
+                panel(ax, strip, fv_grid, xmax * 1e3, f"FastVideo Diffusion Transformer Block: {len(fv)} kernels, {fv_span / 1e3:.1f} ms", fv_span / 1e3,
                       f"per-SM spans: {source}   SM-time idle: {fv_idle:.0%}   sparse attention: 170 CTAs on {SMS} "
                       f"SMs for {attn[1] / 1e3:.1f} ms")
             else:
@@ -203,13 +202,13 @@ def main():
                 strip.set_xlim(0, xmax)
                 strip.set_ylim(-0.5, 0.5)
                 strip.axis("off")
-                panel(ax, strip, mk_grid, xmax * 1e3, f"Megakernel: {len(mk):,} instructions, {mk_span / 1e3:.1f} ms",
+                panel(ax, strip, mk_grid, xmax * 1e3, f"Our H3 Diffusion Transformer Block: within one megakernel, {mk_span / 1e3:.1f} ms",
                       mk_span / 1e3, f"SM-time idle (incl. waiting on inputs): {mk_idle:.0%}")
-        axes[-1].set_xlabel("ms into the block", color=MUTED)
+        axes[-1].set_xlabel("ms into the block", color=INK, labelpad=6)
         axes[-1].set_xlim(0, xmax)
         fig.legend(handles=legend, loc="lower center", ncol=5, frameon=False, fontsize=9,
                    bbox_to_anchor=(0.5, 0.0))
-        fig.subplots_adjust(left=0.05, right=0.99, top=0.9 if len(pairs) == 1 else 0.94, bottom=0.3 if len(pairs) == 1 else 0.16)
+        fig.subplots_adjust(left=0.05, right=0.99, top=0.9 if len(pairs) == 1 else 0.94, bottom=0.36 if len(pairs) == 1 else 0.2)
         fig.savefig((OUT or (RES if ours_only else ROOT / "img")) / f"{name}.png", dpi=150, facecolor=fig.get_facecolor())
         plt.close(fig)
     print(f"fastvideo {fv_span / 1e3:.2f} ms idle {fv_idle:.1%}; megakernel {mk_span / 1e3:.2f} ms idle {mk_idle:.1%}")
