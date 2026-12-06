@@ -19,7 +19,7 @@ Fast inference on large AI models is difficult, and yet extremely valuable - mas
 
 Running the calculations for a capable AI model can easily result in several thousand to millions of kernel launches depending on various factors, even for optimized libraries. Recently, emerging research has looked into reducing the time spent *between* operations. The pinnacle of this idea is the **megakernel**, a technique pioneered by Stanford lab [Hazy Research](https://hazyresearch.stanford.edu/) where the entire sequence of operations within an AI model's architecture is explicitly written into a single kernel. Megakernels expose far more opportunities for fine-grained scheduling and synchronization between operations across the SMs and warps of a GPU, eliminating pockets of idle time called bubbles.
 
-![alt text](image.png)
+![alt text](img/cmu_bubbles.png)
 Diagram from CMU 15-779 slides, Lecture 7 
 
 Hazy Research did a promising initial proof-of-concept on Llama-3.2-1b, a relatively small large language model, using their own custom megakernel compiler and runtime framework. Our goal was to extend their work to a generative video model instead of an LLM, specifically Minimax H3. The operations that make up the architecture of video models have significantly different properties than those of language models, and so we were interested to what extent this idea remains successful under this new type of workload.
@@ -28,11 +28,65 @@ Hazy Research did a promising initial proof-of-concept on Llama-3.2-1b, a relati
 Below, we'll explain the background of several important concepts to set up our project.
 
 ## Minimax H3
-The particular model we are building our megakernel for is [Minimax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3), a video generation model developed by AI lab MiniMax. 
+The particular model we are interested in building our megakernel for is [Minimax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3), a video generation model developed by AI lab MiniMax that, as of October 2026, is state of the art. The architecture of H3 looks like this at a very high level: 
+
+![alt text](img/h3_architecture1.png)
+
+A user types in a prompt in English, which gets encoded into a context-aware representation suitable for the model to process. This encoding gets passed into the Diffusion Transformer (DiT), the main block of the model that iteratively performs the video generation process. This is where most of the compute and time is spent. Finally, the output of this block is passed through the decoder, which translates back from the model's internal (latent) representation of this now completely generated video into an actual sequence of images and audio that the user can watch.
+
+Neural networks in general can be thought of as massive functions that are parameterized by many (several billion in the case of H3) weights (also called parameters) that are learned during the training process. Passing the input through this sequence of blocks, then, is equivalent to applying the learned weights of H3 on the input via various operations, like GEMM, attention, adaptive layer normalization, and more. To do so, the entirety of these learned weights need to be resident on RAM during inference. For the original H3 specifically, this came out to be somewhere around 70 billion parameters, which, at a precision of 16 bits per weight, comes out to 144 GB needed to simply load the model in.
+
+We chose FastVideo's smaller version of H3, [FastH3](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4), instead, which features a much smaller DiT and stores weights in NVFP4, which specifies 4 bits per parameter.
+
+Let's take a close look at each of these of these blocks. The encoder here is a trivially small part of the entire runtime, and so we didn't focus on it in this project.
+
+![DiT](img/dit.png)
+
+the dit starts with noise for the latents, pass through transformer 50 times, whole thing gets done 8 times. 
+
+![decoder](img/decoder.png)
+
+decoder has a bunch of stuff.
+
 
 ## Hazy Megakernel Framework
 
-# Code
+### Compiler
+scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
+
+### Runtime
+warp roles and stuff
+
+# Our Work
+
+DiT, per block (10 ops):
+- NORM_MOD_QUANT
+- GEMM_QKV
+- ATTN_QUANT
+- VSA_SELECT
+- ATTN_SPARSE
+- ATTN_GATE
+- GEMM_OUT
+- NORM_MOD_QUANT
+- GEMM_FC1
+- GEMM_FC2
+
+after 400th dit transformer and first decoder:
+- DIT_HEAD: the DiT's norm_out and proj_out, 5376 → 96
+- DEC_INPUT: the final update to clean latents, VAE denormalize, post_quant_conv and proj_in, plus the register and cls tokens
+
+Decoder, per block (3 op types, 9 steps):
+- DEC_ROWQUANT (x, norm1): RMSNorm, Hadamard rotation, int8 quantize
+- DEC_GEMM (QKV): epilogue does QK-norm and RoPE
+- DEC_ATTN: full attention within a tile
+- DEC_ROWQUANT (attention output)
+- DEC_GEMM (out): epilogue does the gated residual
+- DEC_ROWQUANT (x, norm2)
+- DEC_GEMM (W1): epilogue does SwiGLU
+- DEC_ROWQUANT (SwiGLU output)
+- DEC_GEMM (W2): epilogue does the gated residual
+
+## Code
 
 The megakernel directory is an extension of Hazy Research megakernels [repository](https://github.com/HazyResearch/Megakernels/tree/main)
 ([blog post](https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles))
