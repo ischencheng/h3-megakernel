@@ -122,6 +122,14 @@ DUMMIES = {
     "din_conv": ((24, 25), torch.float32),
     "din_proj": ((2048, 25), torch.float32),
     "din_reg": ((5, 2048), torch.float32),
+    "step_lat_v": ((1, 96), torch.float32),
+    "step_lat_a": ((1, 32), torch.float32),
+    "step_text": ((1, H), torch.bfloat16),
+    "step_src": ((128,), torch.int32),
+    "step_w": ((2 * 96, H), torch.bfloat16),
+    "step_b": ((H,), torch.float32),
+    "step_aw": ((2 * 32, H), torch.bfloat16),
+    "step_ab": ((H,), torch.float32),
 }
 
 
@@ -216,6 +224,14 @@ class H3Globals(BaseGlobals):
     din_conv: Tensor | None = None
     din_proj: Tensor | None = None
     din_reg: Tensor | None = None
+    step_lat_v: Tensor | None = None
+    step_lat_a: Tensor | None = None
+    step_text: Tensor | None = None
+    step_src: Tensor | None = None
+    step_w: Tensor | None = None
+    step_b: Tensor | None = None
+    step_aw: Tensor | None = None
+    step_ab: Tensor | None = None
 
     def __post_init__(self):
         super().__post_init__()
@@ -646,3 +662,26 @@ class DecInput(Instruction):
     @classmethod
     def opcode(cls) -> int:
         return OPCODE_DEC_INPUT
+
+
+OPCODE_DIT_STEP = 19  # must match megakernel/src/h3.cuh
+
+
+# DitStepOp in ops/dit_step.cuh: the start of denoising step `step` on 128 compact rows. For step > 0 the scheduler
+# update of their latents from step - 1's head_v / head_a (FastVideo's MiniMaxH3Scheduler.step, fp32, no FMA):
+# denoised = x + s * v, x = ratio * x + (1 - ratio) * denoised; then x = bf16(proj_in(latents)) on video rows,
+# bf16(audio_proj_in(latents)) on audio rows, the text rows put back, zeros on pad rows
+@dataclass
+class DitStep(Instruction):
+    row_tile: int     # s.instruction()[1]
+    s_v: int = 0      # s.instruction()[2]: video 1 - t as float32 bits
+    ratio_v: int = 0  # s.instruction()[3]: video sigma_next / sigma
+    rest_v: int = 0   # s.instruction()[4]: video 1 - ratio
+    s_a: int = 0      # s.instruction()[5]: audio 1 - t
+    ratio_a: int = 0  # s.instruction()[6]: audio sigma_next / sigma
+    rest_a: int = 0   # s.instruction()[7]: audio 1 - ratio
+    audio: int = 0    # s.instruction()[8]: 1 = the tile has audio rows
+
+    @classmethod
+    def opcode(cls) -> int:
+        return OPCODE_DIT_STEP

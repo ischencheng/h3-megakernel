@@ -29,6 +29,7 @@ using config = megakernel::default_config;
 #define OPCODE_DEC_ATTN 16 // video decoder: attention of one tile
 #define OPCODE_DIT_HEAD 17 // DiT output head: norm_out and proj_out of 128 rows, the velocity
 #define OPCODE_DEC_INPUT 18 // video decoder input from the velocity: Euler step, post_quant_conv and proj_in
+#define OPCODE_DIT_STEP 19 // a denoising step's start on 128 rows: scheduler update of the latents, proj_in into x
 
 // constants for h3 architecture
 
@@ -205,6 +206,16 @@ struct globals_t {
     dec_table_t din_conv;    // [24, 25] post_quant_conv weight | bias
     dec_table_t din_proj;    // [2048, 25] proj_in weight | bias
     dec_rows_t din_reg;      // [5, 2048] the register tokens, then the cls token (zeros)
+
+    // DIT_STEP: the latents live here for the whole launch, and each step's x is made from them
+    dec_table_t step_lat_v;  // [video tokens, 96] fp32 video latents, updated in place each step
+    dec_table_t step_lat_a;  // [audio tokens, 32] fp32 audio latents, updated in place each step
+    hidden_col_t step_text;  // [text tokens, 5376] bf16 _refined_text rows, put back into x every step
+    token_index_t step_src;  // [S] per compact row: video token i, audio token n_video + j, text n_video + n_audio + k, -1 pad
+    hidden_col_t step_w;     // [2 x 96, 5376] proj_in's fp32 weight transposed, as bf16 high halves, then low halves
+    dec_vec_t step_b;        // [5376] proj_in bias, fp32
+    hidden_col_t step_aw;    // [2 x 32, 5376] audio_proj_in's fp32 weight transposed, high halves, then low halves
+    dec_vec_t step_ab;       // [5376] audio_proj_in bias, fp32
 
     // launch shape for kittens::py::bind_kernel: one block per SM, since the
     // runtime indexes instructions by get_smid(), not blockIdx.x

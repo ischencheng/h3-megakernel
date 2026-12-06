@@ -131,6 +131,36 @@ def decoder_input_reference(v: torch.Tensor, din: DecoderInput, vidx: torch.Tens
     return torch.where(kind[:, None] < 0, reg[(-1 - kind).clamp(min=0).long()], out)
 
 
+def step_scalars(t: float, sigma: float, sigma_next: float) -> tuple[int, int, int]:
+    """DitStep's 1 - t, ratio and 1 - ratio of one modality as float32 bits, as MiniMaxH3Scheduler.step computes them:
+    t from scheduler.timesteps, sigma and sigma_next from scheduler.sigmas, all float32"""
+    t, sigma, sigma_next = (torch.as_tensor(v, dtype=torch.float32) for v in (t, sigma, sigma_next))
+    ratio = sigma_next / sigma
+    return f32_bits(float(1 - t)), f32_bits(float(ratio)), f32_bits(float(1.0 - ratio))
+
+
+def step_reference(lat: torch.Tensor, vel: torch.Tensor, t: float, sigma: float, sigma_next: float) -> torch.Tensor:
+    """MiniMaxH3Scheduler.step's deterministic update of fp32 latents with fp32 velocity, in its order of operations"""
+    f32 = lambda v: torch.as_tensor(v, dtype=torch.float32, device=lat.device)
+    denoised = lat + (1 - f32(t)) * vel
+    ratio = f32(sigma_next) / f32(sigma)
+    return ratio * lat + (1.0 - ratio) * denoised
+
+
+def embed_reference(lat_v, lat_a, text, src, w, b, aw, ab, rows: int) -> torch.Tensor:
+    """x [rows, 5376] bf16 as FastVideo builds it from the latents: proj_in on video rows, audio_proj_in on audio rows,
+    the text rows as they are, zeros on pad rows; src as DitStep's step_src"""
+    x = torch.zeros(rows, H, dtype=torch.bfloat16, device=lat_v.device)
+    src = src.long()
+    nv, na = lat_v.shape[0], lat_a.shape[0]
+    for lo, hi, value in ((0, nv, lambda i: torch.nn.functional.linear(lat_v[i], w, b)),
+                          (nv, nv + na, lambda i: torch.nn.functional.linear(lat_a[i - nv], aw, ab)),
+                          (nv + na, nv + na + text.shape[0], lambda i: text[i - nv - na])):
+        r = ((src >= lo) & (src < hi)).nonzero().squeeze(1)
+        x[r] = value(src[r]).to(torch.bfloat16)
+    return x
+
+
 def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
     """DIT_HEAD's and DEC_INPUT's globals; head.index is in tile order, the head runs on compact rows"""
     dev = g.x.device

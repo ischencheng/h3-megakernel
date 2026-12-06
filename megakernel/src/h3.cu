@@ -123,5 +123,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &globals_t::din_params,
         &globals_t::din_conv,
         &globals_t::din_proj,
-        &globals_t::din_reg);
+        &globals_t::din_reg,
+        &globals_t::step_lat_v,
+        &globals_t::step_lat_a,
+        &globals_t::step_text,
+        &globals_t::step_src,
+        &globals_t::step_w,
+        &globals_t::step_b,
+        &globals_t::step_aw,
+        &globals_t::step_ab);
 }
