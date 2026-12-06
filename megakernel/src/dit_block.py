@@ -17,7 +17,7 @@ from instructions import (
     VsaSelect, VSA_K, VSA_Q, VSA_V,
 )
 from scheduler import (
-    LAYER_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node, ScheduleBuilder,
+    LAYER_WORD, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, STEP_WORD, TIMING_SLOTS, WAIT2_SLOT_WORD, DAG_Node, ScheduleBuilder,
     assign_slots, assign_to_sms, round_robin_assign_to_sms, serialize_and_pad, set_queues, simulate_assign,
     tensorize_instructions,
 )
@@ -357,9 +357,9 @@ def _serialize(queues, slots: dict, counts: dict, device) -> list[torch.Tensor]:
 
 
 def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = "sim", overlap: bool = True,
-                 costs: dict | None = None) -> DitBlockGlobals:
-    """one launch of len(models) blocks on models[0]'s inputs: block 0's queues, then a later block's queues
-    copied per layer with its own slots, layer and scalars"""
+                 costs: dict | None = None, steps: int = 1) -> DitBlockGlobals:
+    """one launch of steps x len(models) blocks on models[0]'s inputs: block 0's queues, then a later block's queues
+    copied per layer with its own slots, step, block and scalars"""
     g = DitBlock.make_globals(models[0])
     params, weights = [block_params(m) for m in models], [block_weights(m) for m in models]
     for name in list(weights[0]):
@@ -378,8 +378,9 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
     rows0, rows1 = _serialize(q0, slots, counts, dev), _serialize(q1, slots, counts, dev)
 
     first_rows, later_rows = torch.cat(rows0), torch.cat(rows1)  # SM after SM
-    layers = [_patch_layer(first_rows if l == 0 else later_rows, l, l * nslots, p, params[0])
-              for l, p in enumerate(params)]
+    B = len(models)
+    layers = [_patch_layer(first_rows if l == 0 else later_rows, l % B, l * nslots, params[l % B], params[0], l // B)
+              for l in range(steps * B)]
     # SM s runs its part of block 0, then of block 1, ...
     n0, n1 = [len(q) for q in q0], [len(q) for q in q1]
     off0, off1 = [0], [0]
@@ -388,10 +389,10 @@ def build_layers(models: list[DitBlockModel], timings: bool = True, mode: str = 
         off1.append(off1[-1] + b)
     per_sm = [torch.cat([layers[0][off0[s]:off0[s + 1]]] + [layers[l][off1[s]:off1[s + 1]] for l in range(1, len(layers))])
               for s in range(len(q0))]
-    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, len(models)
+    g.layer_slots, g.layer_counts, g.layer_nslots, g.num_layers = slots, counts, nslots, len(layers)
     g.layer_lens = (n0, n1)  # per SM: instructions of block 0 and of each later block, for first_layers
-    g.layer_end = ends[1] if len(models) > 1 else ends[0]  # simulated end of the last block, None for "rr"
-    set_queues(g, per_sm, len(models) * nslots, timings)
+    g.layer_end = ends[1] if len(layers) > 1 else ends[0]  # simulated end of the last block, None for "rr"
+    set_queues(g, per_sm, len(layers) * nslots, timings)
     return g
 
 
@@ -403,8 +404,9 @@ def first_layers(g, n: int) -> torch.Tensor:
     return torch.stack([torch.cat([r, r.new_zeros(longest - r.shape[0], r.shape[1])]) for r in rows])
 
 
-def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams) -> torch.Tensor:
-    """base's instructions for block `layer`: its slots (ids + shift), weights and scalars"""
+def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, p0: DitBlockParams,
+                 step: int = 0) -> torch.Tensor:
+    """base's instructions for block `layer` of denoising step `step`: its slots (ids + shift), weights, tables and scalars"""
     assert (p.vsa_flags, p.vsa_spans, p.vsa_prefix) == (p0.vsa_flags, p0.vsa_spans, p0.vsa_prefix)
     signal, wait, count = SIGNAL_SLOT_WORD, SIGNAL_SLOT_WORD + 1, SIGNAL_SLOT_WORD + 2
     wait2, count2 = WAIT2_SLOT_WORD, WAIT2_SLOT_WORD + 1
@@ -413,6 +415,7 @@ def _patch_layer(base: torch.Tensor, layer: int, shift: int, p: DitBlockParams, 
     qkv = is_op(GemmQkv)
     ins = base.clone()
     ins[:, LAYER_WORD] = layer
+    ins[:, STEP_WORD] = step
     for word, present in ((signal, base[:, signal] > 0), (SIGNAL_SLOT2_WORD, base[:, SIGNAL_SLOT2_WORD] > 0),
                           (wait, base[:, count] > 0), (wait2, base[:, count2] > 0)):
         ins[:, word] += present * shift  # every layer has its own slots
