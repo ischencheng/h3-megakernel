@@ -3,7 +3,7 @@
 # where the time went (a waterfall), per-SM timelines, and each stage's finish time in the block
 #   python dec_charts.py <nsys run dir with request_cuda_gpu_trace.csv and dec_block0.pt> <out dir> [ncu run dir]
 # both runs are baseline/fastvideo_modal.py with --args "--shapes 1344x768 --swap vae --arms megakernel --no-checks
-# --profile-block", one with --nsys and one with --ncu (docs/realtime-480p.md); each traces only FastVideo's decode call
+# --profile-block", one with --nsys and one with --ncu; each traces only FastVideo's decode call
 import csv
 import sys
 from pathlib import Path

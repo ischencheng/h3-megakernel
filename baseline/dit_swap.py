@@ -159,7 +159,7 @@ class DitSwap:
         out[:row_map.numel()] = t[row_map]
         return out
 
-    # block 0 both ways on this step's input, for the bubbles figure (megakernel/src/tests/plot_bubbles.py):
+    # block 0 both ways on this step's input, for the bubbles figure (megakernel/src/tests/bubbles_plot.py):
     # FastVideo's kernels inside cudaProfilerStart / Stop for nsys or ncu, and the megakernel's per-SM timings
     @torch.no_grad()
     def profile(self, meta, module, x, temb, adaln_indices, rotary_emb, seq_len):

@@ -1,4 +1,4 @@
-# test for the decoder rowquant op (DEC_ROWQUANT) against stages/video_decoder/kernels.cu
+# test for the decoder rowquant op (DEC_ROWQUANT) against baseline/vae_fused.cu
 
 import struct
 import sys
@@ -8,9 +8,9 @@ import torch
 
 SRC = Path(__file__).resolve().parents[1]
 ROOT = SRC.parents[1]
-sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "stages" / "video_decoder")]
+sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "baseline")]
 
-import fused_block
+import vae_fused
 from instructions import DEC_H, DEC_O, DEC_X_NORM1, DEC_X_NORM2, DecRowquant, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 from build import build
@@ -51,18 +51,18 @@ def run(mk, ref, name, source):
     ok = same_a == 1.0 and same_s == 1.0
     print(f"{name:12s}  rows={ROWS}  ops={len(nodes)}  int8_match={same_a:.6f}  scale_match={same_s:.6f}  "
           f"{'PASS' if ok else 'FAIL'}")
-    return ok, {"case": name, "ours": gpu_ms(ours), "kernels.cu": gpu_ms(theirs)}
+    return ok, {"case": name, "ours": gpu_ms(ours), "vae_fused.cu": gpu_ms(theirs)}
 
 
 def main():
-    mk, ref = build(), fused_block.ext()
+    mk, ref = build(), vae_fused.ext()
     cases = [("x, norm1", DEC_X_NORM1), ("attn out", DEC_O), ("x, norm2", DEC_X_NORM2), ("swiglu out", DEC_H)]
     results = [run(mk, ref, *case) for case in cases]
 
     print("\ntime per call (ms), one 1344x768 decoder call")
-    print(f"{'case':>12}  {'ours':>8}  {'kernels.cu':>10}")
+    print(f"{'case':>12}  {'ours':>8}  {'vae_fused.cu':>12}")
     for _, t in results:
-        print(f"{t['case']:>12}  {t['ours']:>8.3f}  {t['kernels.cu']:>10.3f}")
+        print(f"{t['case']:>12}  {t['ours']:>8.3f}  {t['vae_fused.cu']:>12.3f}")
     if not all(ok for ok, _ in results):
         raise SystemExit(1)
 

@@ -1,6 +1,6 @@
 # README figures: how a block is scheduled onto the SMs (img/scheduling.png), one 832x480 request
 # (img/final_chart/request_832x480.png, the stage times of FastVideo's 832x480 request with --swap final, second
-# request of each arm) and the decoder ops before and after (img/dec_ops_before_after.png, docs/realtime-480p.md)
+# request of each arm) and the decoder ops before and after (img/dec_ops_before_after.png)
 #   python readme_charts.py img
 import sys
 from pathlib import Path
@@ -123,7 +123,7 @@ def request(path):
 
 
 def decoder_ops(path):
-    # one 1344x768 decoder call, each op alone (docs/realtime-480p.md, "Video decoder per call")
+    # one 1344x768 decoder call, each op alone
     ops = ["Row quantize, x and norm1", "Row quantize, attention output", "Row quantize, x and norm2",
            "Row quantize, SwiGLU output", "GEMM QKV", "GEMM out", "GEMM W1", "GEMM W2", "Attention"]
     before = [0.55, 0.40, 0.54, 1.38, 2.37, 1.45, 6.45, 3.18, 3.47]

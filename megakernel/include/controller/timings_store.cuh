@@ -1,3 +1,5 @@
+// From Hazy Research's Megakernels (include/controller/timings_store.cuh, MIT, see LICENSE); we store
+// TIMING_STORE_WIDTH slots and skip instructions past the timings tensor.
 #pragma once
 
 #include "kittens.cuh"

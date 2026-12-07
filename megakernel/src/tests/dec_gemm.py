@@ -1,4 +1,4 @@
-# test for the decoder int8 gemm op (DEC_GEMM) against stages/video_decoder/kernels.cu
+# test for the decoder int8 gemm op (DEC_GEMM) against baseline/vae_fused.cu
 
 import struct
 import sys
@@ -8,9 +8,9 @@ import torch
 
 SRC = Path(__file__).resolve().parents[1]
 ROOT = SRC.parents[1]
-sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "stages" / "video_decoder")]
+sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "baseline")]
 
-import fused_block
+import vae_fused
 from instructions import DEC_BLOCKS, DEC_OUT, DEC_QKV, DEC_W1, DEC_W2, DEC_W_ROWS, DecGemm, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
 from build import build
@@ -31,7 +31,7 @@ def i8(*shape):
 
 
 def main():
-    mk, ref = build(), fused_block.ext()
+    mk, ref = build(), vae_fused.ext()
     torch.manual_seed(0)
     dev = torch.device("cuda")
     a, a_ffn = i8(ROWS, H), i8(ROWS, F)
@@ -90,9 +90,9 @@ def main():
             timings.append((name, gpu_ms(ours), gpu_ms(lambda: reference(xr))))
 
     print("\ntime per call (ms), one 1344x768 decoder call")
-    print(f"{'linear':>6}  {'ours':>8}  {'kernels.cu':>10}")
+    print(f"{'linear':>6}  {'ours':>8}  {'vae_fused.cu':>12}")
     for name, ours_ms, ref_ms in timings:
-        print(f"{name:>6}  {ours_ms:>8.3f}  {ref_ms:>10.3f}")
+        print(f"{name:>6}  {ours_ms:>8.3f}  {ref_ms:>12.3f}")
     if not ok_all:
         raise SystemExit(1)
 

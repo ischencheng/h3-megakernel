@@ -1,3 +1,5 @@
+// From Hazy Research's Megakernels (include/util.cuh, MIT, see LICENSE); we moved the consumers' register increase
+// into the worker macro.
 #pragma once
 
 #include "kittens.cuh"
