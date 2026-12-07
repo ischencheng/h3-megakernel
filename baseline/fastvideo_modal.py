@@ -42,15 +42,14 @@ image = (
     .add_local_dir(HERE / "nvbit_cta", "/opt/nvbit_release_x86_64/tools/cta_time", copy=True, ignore=["*.py"])
     .run_commands("cd /opt/nvbit_release_x86_64/tools/cta_time && cmake -S . -B build -DNVBIT_TOOL_CUDA_ARCHITECTURES=120"
                   " && cmake --build build && find build -name 'cta_time*.so'")
-    # H3MK_EXT_DIR keeps the decoder kernels' build (stages/video_decoder) across runs
+    # H3MK_EXT_DIR keeps the decoder kernels' build (vae_fused.cu) across runs
     .env({"HF_HOME": "/cache/hf", "HF_XET_HIGH_PERFORMANCE": "1", "H3MK_EXT_DIR": "/cache/h3mk-ext",
           # kept across runs: flashinfer's JIT kernels, torch.compile's (the VAE), the h3 megakernel's nvcc build
           "FLASHINFER_WORKSPACE_BASE": "/cache/flashinfer", "TORCHINDUCTOR_CACHE_DIR": "/cache/inductor",
           "TORCH_EXTENSIONS_DIR": "/cache/torch-ext",
           "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})  # less memory lost to fragmentation
     .add_local_dir(HERE, "/root/baseline", ignore=["**/__pycache__/**"])
-    .add_local_dir(HERE.parent / "stages", "/root/h3mk/stages", ignore=["**/__pycache__/**"])
-    # the h3 megakernel, for the DiT (dit_swap.py) and the video decoder (stages/video_decoder/megakernel.py)
+    # the h3 megakernel, for the DiT (dit_swap.py) and the video decoder (vae_swap.py)
     .add_local_dir(HERE.parent / "megakernel", "/root/h3mk/megakernel", ignore=["**/__pycache__/**", "results/**"])
     .add_local_dir(HERE.parent / "ThunderKittens" / "include", "/root/h3mk/ThunderKittens/include")
 )

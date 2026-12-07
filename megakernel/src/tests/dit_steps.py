@@ -25,7 +25,7 @@ import sys
 import torch
 
 from norm1 import build  # also puts megakernel/src on sys.path, so keep it first
-import dec_block as dec  # puts stages/video_decoder on sys.path
+import dec_block as dec  # puts baseline/ on sys.path
 from dit_block import _serialize, build_layers, compact_rows, random_model
 from instructions import DEC_BLOCKS
 from pipeline import (AUDIO, C, DEC_H, H, PATCH, DecoderInput, Head, append_decoder, decoder_index_maps,

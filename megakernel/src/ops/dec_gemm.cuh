@@ -1,4 +1,4 @@
-// video decoder int8 gemm with kernels.cu's epilogues: qkv with qk norm and rope, gated residual, swiglu
+// video decoder int8 gemm with vae_fused.cu's epilogues: qkv with qk norm and rope, gated residual, swiglu
 
 #pragma once
 #include "../h3.cuh"

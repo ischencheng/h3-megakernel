@@ -27,7 +27,7 @@ __device__ __forceinline__ float silu_fast(float g) {
     return div_by(g, d, recip(d));
 }
 
-// int8 of v / s16 as kernels.cu rounds it, with r = recip(s16) once per row. For every fp16 v and positive fp16
+// int8 of v / s16 as vae_fused.cu rounds it, with r = recip(s16) once per row. For every fp16 v and positive fp16
 // s16 the int8 is the one __fdiv_rn gives; the quotient itself differs only at v = -0
 __device__ __forceinline__ int8_t quantize(float v, float s16, float r) {
     const float x = s16 > 0.f ? rintf(__half2float(__float2half_rn(div_by(v, s16, r)))) : 0.f;

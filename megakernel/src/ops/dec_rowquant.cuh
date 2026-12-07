@@ -1,4 +1,4 @@
-// video decoder rows: optional rmsnorm, hadamard rotation in groups of 256 and int8 quantize, as stages/video_decoder/kernels.cu
+// video decoder rows: optional rmsnorm, hadamard rotation in groups of 256 and int8 quantize, as baseline/vae_fused.cu
 
 #pragma once
 #include "../h3.cuh"
@@ -46,7 +46,7 @@ struct DecRowquantOp : megakernel::NoOp<config> {
         }
     }
 
-    // sums or maxes of R rows over the warpgroup, each in kernels.cu's order
+    // sums or maxes of R rows over the warpgroup, each in vae_fused.cu's order
     template <bool MAX, int R>
     __device__ static inline void reduce(float (&x)[R], float *red, int wg, int warp, int lane) {
         #pragma unroll
