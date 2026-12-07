@@ -107,12 +107,6 @@ Fusing ops together saves the most in both blocks. In the DiT, faster kernels sa
 
 # Iterations and Improvements
 
-### Compiler
-scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
-
-### Runtime
-warp roles and stuff
-
 ### Diffusion transformer block
 
 ![](img/cumulative_per_stage.png)
