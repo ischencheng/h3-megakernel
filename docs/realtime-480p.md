@@ -104,6 +104,27 @@ The ops together went from 19.8 ms to 16.7 ms, against 14.0 ms for kernels.cu an
 
 The GEMMs are still 1.18x to 1.22x slower than kernels.cu. We think most of that is the epilogue. kernels.cu runs two 128x128 CTAs per SM, so one CTA's epilogue overlaps the other's K loop. Our 8 consumer warps all stop for the epilogue, and the tensor cores wait.
 
+### One decoder block against FastVideo's
+
+These charts compare one 1344x768 decoder block, 28 tiles of 1,797 tokens, with FastVideo's, the way the charts in `img/final_chart/` do for the DiT block. FastVideo's block is from an nsys trace of its own decode of one clip in its pipeline, which runs all 28 tiles in one forward from CUDA graphs: 36 kernels, 24.16 ms for the median of its 23 full blocks (24.11 to 24.21 ms). Ours is block 0 alone in one megakernel launch on that clip's input, with each instruction's start and end in SM cycles: 16.04 ms, the median of three launches.
+
+![dec_attr_chart_singleblock](../img/final_chart/dec_attr_chart_singleblock.png)
+
+Each bar is measured, and together they give our 16.04 ms.
+
+- Launch gaps, 0.01 ms: FastVideo's block minus its kernels' times. Its CUDA graphs run the kernels back to back.
+- Fusion, 9.79 ms: FastVideo's kernels other than the int8 GEMMs and attention take 12.29 ms. Before each int8 GEMM it rotates the input with an fp16 GEMM and quantizes it per row in two more kernels, and the norms, q/k norm, RoPE and SwiGLU are kernels of their own. Our four row quantizes take 2.50 ms and also do the norms and the rotation. The rest runs in the GEMM epilogues.
+- GEMMs and attention, 2.25 ms slower: FastVideo's int8 GEMMs and attention take 11.86 ms, ours 14.11 ms with each step in its own launch. Our GEMMs carry the fused epilogues, and our attention takes 3.06 ms against 2.30 ms for FastVideo's flash attention.
+- Overlap between ops, 0.58 ms: the block's 9 steps take 16.61 ms in launches of their own and 16.04 ms in one launch.
+
+![dec_bubbles_final_768](../img/final_chart/dec_bubbles_final_768.png)
+
+Each row of the timeline is an SM. Ours shows each instruction's own cycle counts. FastVideo's per-SM spans are estimated from ncu's minimum, mean and maximum of each kernel's active SM cycles, as `bubbles_plot.py` does without nvbit. By that estimate 1.2% of FastVideo's SM time is idle, against 5.3% of ours: our block leaves more bubbles, but fusion removes 9.8 ms of kernels. Three quarters of ours is at the end, where SMs that finished their last w2 tile wait for the slowest one. Most of the rest is at the start of w2, where its row blocks wait for the row quantize of the SwiGLU output.
+
+![dec_cumulative_block_final](../img/final_chart/dec_cumulative_block_final.png)
+
+The lines are each stage's finish time in the block, and the bars are what each stage saves. QKV saves the most, 3.6 ms: FastVideo runs q, k and v as three linears, each with its rotation and quantize, then q/k norm and RoPE, 5.75 ms in all, where ours is one GEMM with q/k norm and RoPE in its epilogue. w1 saves 2.3 ms: FastVideo runs SwiGLU as a kernel of its own, 2.75 ms, where ours is in the GEMM epilogue. Attention is 0.7 ms slower, and the out projection 0.1 ms.
+
 ### Hiding the bubbles
 
 A megakernel has no gaps between launches, but an SM still sits idle when its next instruction waits for inputs, or when it has no instructions left. The megakernel records cycle counts for every instruction: when it started, when its inputs were ready and when its consumers finished. We call the SM time outside that work "not working". All tables in this section give the same outputs bit for bit in every arm, since only the order of the instructions changes.
@@ -295,6 +316,20 @@ modal run megakernel/src/tests/dec_div_modal.py
 ```
 
 `dec_gemm_modal.py --ncu w1` profiles one linear's launch with Nsight Compute and saves the report next to the output.
+
+The decoder block charts take two runs of FastVideo's 1344x768 request, one under nsys and one under ncu, each tracing only FastVideo's decode of one clip. `--profile-block` also saves our block 0's cycle counts and step times to the nsys run. Then `megakernel/src/tests/dec_charts.py` draws the charts from the two runs' folders, `runs/<id>` on the `h3-megakernel-cache` volume:
+
+```bash
+H3MK_FV_SRC=<checkout> modal run baseline/fastvideo_modal.py::go --run-id <nsys id> --nsys --args "--shapes 1344x768 --swap vae --arms megakernel --no-checks --profile-block"
+```
+
+```bash
+H3MK_FV_SRC=<checkout> modal run baseline/fastvideo_modal.py::go --run-id <ncu id> --ncu "--metrics sm__cycles_active.avg,sm__cycles_active.min,sm__cycles_active.max,sm__cycles_elapsed.avg" --args "--shapes 1344x768 --swap vae --arms megakernel --no-checks --profile-block"
+```
+
+```bash
+python megakernel/src/tests/dec_charts.py <nsys run folder> img/final_chart <ncu run folder>
+```
 
 For FastVideo's request with every arm, from a FastVideo checkout at `ce970eb`:
 

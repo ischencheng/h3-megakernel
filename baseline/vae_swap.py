@@ -2,6 +2,8 @@
 # so the fused and megakernel arms run a copy of it, eagerly, for each _decode_clip call
 import os
 import time
+from itertools import groupby
+from pathlib import Path
 
 import torch
 from fastvideo.models.vaes import minimax_h3_video as vae
@@ -14,7 +16,7 @@ _DECODE_CLIP = vae.AutoencoderKLMiniMaxH3._decode_clip
 
 
 # MiniMaxH3VideoViTDecoder3d.forward with the fused blocks, or with all blocks in one megakernel launch
-def decoder_forward(dec, packed, hidden_states, checker=None, mk=None):
+def decoder_forward(dec, packed, hidden_states, checker=None, mk=None, profile=None):
     batch_size, num_channels, num_frames, height, width = hidden_states.shape
     hidden_states = hidden_states.permute(0, 2, 3, 4, 1).reshape(batch_size, num_frames * height * width, num_channels)
     hidden_states = dec.proj_in(hidden_states)
@@ -30,6 +32,8 @@ def decoder_forward(dec, packed, hidden_states, checker=None, mk=None):
     position_ids = position_ids.unsqueeze(0).expand(batch_size, -1, -1)
     suffix_ids = position_ids.new_zeros((batch_size, dec.num_register_tokens + 1, 3))
     rotary_emb = dec.rope(torch.cat([position_ids, suffix_ids], dim=1))
+    if profile is not None:
+        profile(hidden_states, rotary_emb)
     if mk is not None:
         blocks_in = hidden_states.clone() if checker is not None else None
         hidden_states = mk.forward(hidden_states, rotary_emb)  # in place, like the fused blocks
@@ -69,6 +73,7 @@ class VaeSwap:
         self.packed = None
         self.mk = None
         self.checked = set()  # only the first request of each arm runs the checks
+        self.profile_on = os.environ.get("H3MK_PROFILE_BLOCK") == "1"  # fastvideo_capacity.py --profile-block
         self.set_arm("fastvideo")
         swap = self
         vae.AutoencoderKLMiniMaxH3._decode_clip = lambda module, z: swap.decode_clip(module, z)
@@ -86,6 +91,15 @@ class VaeSwap:
             self.mk = megakernel.Decoder(dec.transformer_blocks)
             megakernel.ext()
         compiled = dec.__dict__.get("forward")
+        profile = None
+        if self.profile_on and self.arm == "megakernel" and self.calls == 1:  # a whole clip, after the warmup
+            self.profile_on, profile = False, self.profile
+            # FastVideo's own decode of this clip, for nsys or ncu
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStart()
+            _DECODE_CLIP(module, z)
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
         if self.arm == "fastvideo":
             # the megakernel's instructions for each input shape are built here, outside the timed arm
             forward = compiled or type(dec).forward.__get__(dec)
@@ -95,7 +109,7 @@ class VaeSwap:
             checked = self.calls == 1 and self.arm not in self.checked and self.check_blocks
             checker = self if checked else None
             mk = self.mk if self.arm == "megakernel" else None
-            dec.forward = lambda x: decoder_forward(dec, self.packed, x, checker, mk)
+            dec.forward = lambda x: decoder_forward(dec, self.packed, x, checker, mk, profile)
             if checked:
                 self.checked.add(self.arm)
         start.record()
@@ -110,6 +124,73 @@ class VaeSwap:
         self.clip_events.append((start, end))
         self.calls += 1
         return out
+
+    # block 0 of the clip above on its blocks' input, for the decoder charts (megakernel/src/tests/dec_charts.py):
+    # alone in one launch with every instruction's cycle counts, each of its steps as its own launch, and all blocks
+    @torch.no_grad()
+    def profile(self, x, rotary_emb):
+        from decoder import decoder_schedule, deps
+        from instructions import H3Globals, NoOp
+        from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
+
+        tiles, tokens = x.shape[:2]
+        rows, dev = tiles * tokens, x.device
+        x0, work = x.clone(), torch.empty_like(x)
+        cos, sin = (t.reshape(rows, fused_block.ROTARY).float().contiguous() for t in rotary_emb)
+        h3 = lambda g: megakernel.ext().h3(*g.args(), stream=torch.cuda.current_stream())
+
+        def ready(g):
+            g.dec_x, g.dec_cos, g.dec_sin = work.view(rows, -1), cos, sin
+            return g
+        one = ready(self.mk.build(tiles, tokens, 1, timings=True))
+        every = ready(self.mk.build(tiles, tokens))
+        bufs = self.mk.buffers(tiles, tokens)  # the steps share one set of buffers
+        step_of = lambda n: (type(n.instruction).__name__, getattr(n.instruction, "linear", getattr(n.instruction, "source", 0)))
+        steps = []
+        for _, group in groupby(decoder_schedule(H3Globals(device=dev), tiles, tokens, 1, *self.mk.eps).dag_nodes, key=step_of):
+            g = H3Globals(device=dev, **self.mk.weights, **bufs)
+            nodes = [DAG_Node(deps(n.instruction), []) for n in group]
+            tensorize_instructions(g, assign_to_sms("rr", schedule=Schedule(g, nodes, DAG_Node(NoOp(), []))))
+            steps.append(ready(g))
+
+        def timed(run, reps=3):  # ms of each run; the last run's outputs are kept
+            out = []
+            for _ in range(reps):
+                work.copy_(x0)
+                one.timings.zero_()
+                events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+                events[0].record()
+                marks = run()
+                events[1].record()
+                torch.cuda.synchronize()
+                out.append([events[0].elapsed_time(events[1])] + [a.elapsed_time(b) for a, b in zip(marks, marks[1:])])
+            return out
+
+        def stepped():
+            marks = [torch.cuda.Event(enable_timing=True)]
+            marks[0].record()
+            for g in steps:
+                h3(g)
+                marks.append(torch.cuda.Event(enable_timing=True))
+                marks[-1].record()
+            return marks
+        step_ms = timed(stepped, 5)
+        step_out = work.clone()
+        block_ms = timed(lambda: [h3(one)])
+        same = torch.equal(work, step_out)
+        t, ins = one.timings.cpu(), one.instructions.cpu()  # before timed() zeroes them again
+        all_ms = timed(lambda: [h3(every)])
+        out = Path(os.environ.get("OUT_DIR", "out")) / "dec_block0.pt"
+        # cycles since each SM's start (megakernel/include/util.cuh): consumer warp w 11 + 2w / 12 + 2w, inputs ready 45
+        torch.save({"instructions": ins, "start": t[..., 11:27:2].amin(-1), "end": t[..., 12:28:2].amax(-1),
+                    "ready": t[..., 45], "tiles": tiles, "tokens": tokens, "block_ms": [r[0] for r in block_ms],
+                    "steps_ms": [r[0] for r in step_ms], "step_ms": [r[1:] for r in step_ms],
+                    "all_blocks_ms": [r[0] for r in all_ms], "steps_equal_block": same}, out)
+        print(f"profiled decoder block 0: {tiles} tiles x {tokens} tokens, one launch {block_ms[-1][0]:.2f} ms, "
+              f"one launch per step {step_ms[-1][0]:.2f} ms (same output: {same}), all blocks {all_ms[-1][0]:.2f} ms, "
+              f"{out}", flush=True)
+        del one, every, steps, bufs, work, x0
+        torch.cuda.empty_cache()
 
     # ours and fastvideo's eager block on the same input, both against fp32
     @torch.no_grad()
