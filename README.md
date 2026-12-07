@@ -2,6 +2,7 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 
 * Chen Cheng, Ryan Morris, Neel Shejwalkar
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB (on Modal)
+* For model: FastVideo-FastH3-8-Step-V2-NVFP4-Consumer ([Hugging Face](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer))
 
 For information on how to run the project, please see [QUICKSTART.md](QUICKSTART.md).
 
@@ -11,18 +12,25 @@ For information on how to run the project, please see [QUICKSTART.md](QUICKSTART
 - [Milestone 1](presentations/ms1.pdf), [Milestone 2](presentations/ms2.pdf), [Milestone 3](presentations/ms3.pdf)
 - [Final presentation](presentations/final.pdf)
 
-### Performance Results
-![](img/final_chart/bubbles_final_768.png)
+See more detailed explanation and motivations below the following graphs
+
+### Our megakernel serves FastH3 8-Step NVFP4 34% faster than [FastVideo](https://github.com/hao-ai-lab/FastVideo)
+![](img/final_chart/request_1344x768.png)
 One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
 
+A key result was that running operations together as a megakernel allowed for more fine grained control, with many benefits realized from fusing multiple operations and from overlap between operations, which is shown clearly in the below chart
+
+![](img/final_chart/bubbles_final_768.png)
 ![](img/final_chart/dec_bubbles_final_768.png)
 One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
-### Correctness Comparison
+See a video generated from our megakernel side-by-side with one generated from FastVideo 
+
+Prompt: *A night train sliding past on an elevated track, sparts from the rails, neon city behind, static shot. The subject moves; the Camera does not.*
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
-The two videos use the same prompt and seed and look alike, but they are not identical pixel for pixel. Our kernels round intermediate results differently from FastVideo's, and the 8 denoising steps amplify those tiny differences.
+Note that our kernels round intermediate results differently from FastVideo's, and the 8 denoising steps amplify those tiny differences.
 
 
 # Motivation
