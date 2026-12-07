@@ -85,14 +85,14 @@ With the operations written, we still have to tell each SM what to run and when.
 ![](img/scheduling.png)
 How one block becomes work for the SMs: ops are cut into instructions, instructions wait on counters, and each SM runs its own queue.
 
-First, each operation is cut into many small instructions, each covering one tile of its output: a 128x256 tile of a DiT GEMM, one head group and query block of attention, or 128 rows of a norm. A whole 832x480 request, 8 denoising steps of 50 DiT blocks plus the video decoder, comes out to about 24.7 million instructions, 131,603 per SM.
+First, each operation is cut into many small instructions, each covering one tile of its output: a 128x256 tile of a DiT GEMM, one head group and query block of attention, or 128 rows of a norm. A whole 1344x768 request, 8 denoising steps of 50 DiT blocks plus the video decoder, comes out to about 59.1 million instructions, 314,559 per SM.
 
 Second, instructions wait on each other through counters in global memory. When an instruction finishes, it adds one to its counter, and an instruction that needs that output waits until the counter is full. We keep the counters fine-grained so work starts as soon as its own inputs are ready: attention for one head group starts once that group's q, k and v are done, and the next block's norm on 128 rows starts once those rows' FC2 is done, without waiting for the whole block.
 
 # Final Performance Analysis
 
-![](img/final_chart/request_832x480.png)
-A whole 832x480 request with all 8 denoising steps and the video decoder in one megakernel launch: 8.15 s against FastVideo's 11.35 s, 1.39x faster. Both come from the same run, each after a warmup request. The first request with our megakernel also builds the instructions, which takes 13 s.
+![](img/final_chart/request_1344x768.png)
+A whole 1344x768 request with all 8 denoising steps and the video decoder in one megakernel launch: 23.10 s against FastVideo's 31.02 s, 1.34x faster. Both come from the same run, each after a warmup request. The first request with our megakernel also builds the instructions, which takes 21 s.
 
 ![](img/final_chart/cumulative_block_final.png)
 The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.

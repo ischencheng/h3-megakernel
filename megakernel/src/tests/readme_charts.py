@@ -1,5 +1,5 @@
-# README figures: how a block is scheduled onto the SMs (img/scheduling.png), one 832x480 request
-# (img/final_chart/request_832x480.png, the stage times of FastVideo's 832x480 request with --swap final, second
+# README figures: how a block is scheduled onto the SMs (img/scheduling.png), one 1344x768 request
+# (img/final_chart/request_1344x768.png, the stage times of FastVideo's 1344x768 request with --swap final, second
 # request of each arm) and the decoder ops before and after (img/dec_ops_before_after.png)
 #   python readme_charts.py img
 import sys
@@ -86,12 +86,12 @@ def scheduling(path):
 
 
 def request(path):
-    # the second request of each arm, after a warmup, both in one run of FastVideo's 832x480 request
+    # the second request of each arm, after a warmup, both in one run of FastVideo's 1344x768 request
     other = "text encoder, audio decoder\nand writing the mp4"
-    bars = [("FastVideo", [("DiT, 8 steps", 9.008, "#2a7fde"), ("video decoder", 1.896, "#8fbcef"),
-                           (other, 0.448, "#c9c9c6")], 11.35),
-            ("Our megakernel", [("DiT and video decoder, one launch", 7.701, "#f07030"), (other, 0.445, "#c9c9c6")],
-             8.15)]
+    bars = [("FastVideo", [("DiT, 8 steps", 25.9353, "#2a7fde"), ("video decoder", 4.441, "#8fbcef"),
+                           (other, 0.640, "#c9c9c6")], 31.02),
+            ("Our megakernel", [("DiT and video decoder, one launch", 22.453, "#f07030"), (other, 0.643, "#c9c9c6")],
+             23.10)]
     fig, ax = plt.subplots(figsize=(14.5, 4.6))
     fig.patch.set_facecolor("white")
     for y, (name, parts, total) in zip((1, 0), bars):
@@ -102,10 +102,10 @@ def request(path):
                 ax.text(left + t / 2, y, f"{label}\n{t:.2f} s", ha="center", va="center", fontsize=12.5,
                         color="white" if color in ("#2a7fde", "#f07030") else "#1f1f1e", fontweight="bold")
             left += t
-        ax.text(left + 0.12, y, f"{total:.2f} s" + ("" if y else f"  ({11.35 / total:.2f}x faster)"), va="center",
+        ax.text(left + 0.12, y, f"{total:.2f} s" + ("" if y else f"  ({bars[0][2] / total:.2f}x faster)"), va="center",
                 fontsize=14, fontweight="bold")
     ax.set_yticks([1, 0], [b[0] for b in bars], fontsize=14, fontweight="bold")
-    ax.set_xlim(0, 13.4)
+    ax.set_xlim(0, 36.5)
     ax.set_xlabel("seconds for one request", fontsize=12, color="#6b6b68")
     ax.tick_params(axis="x", labelsize=12, colors="#6b6b68")
     ax.tick_params(axis="y", length=0)
@@ -116,7 +116,7 @@ def request(path):
     ax.set_ylim(-0.75, 1.45)
     ax.legend(handles=[Patch(color="#c9c9c6", label="text encoder, audio decoder and writing the mp4")],
               loc="lower right", frameon=False, fontsize=11.5)
-    ax.set_title("One 832x480 Video Request Using Minimax H3 Weights", loc="left", fontsize=16, fontweight="bold")
+    ax.set_title("One 1344x768 Video Request Using Minimax H3 Weights", loc="left", fontsize=16, fontweight="bold")
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -155,5 +155,5 @@ def decoder_ops(path):
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     scheduling(OUT / "scheduling.png")
-    request(OUT / "final_chart" / "request_832x480.png")
+    request(OUT / "final_chart" / "request_1344x768.png")
     decoder_ops(OUT / "dec_ops_before_after.png")
