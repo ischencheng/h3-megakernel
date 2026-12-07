@@ -75,7 +75,7 @@ def scheduling(path):
                                         fc=STAGE[s], ec="none"))
             x += w
     ax.text(12.15, 3.35, "⋮", ha="center", va="center", fontsize=22, color=INK)
-    ax.text(12.15, 1.25, "DiT: queues from a simulation of the 188 SMs\ndecoder: round robin",
+    ax.text(12.15, 1.25, "built for two blocks,\ncopied for the rest",
             ha="center", va="center", fontsize=11.5, color=MUTED)
 
     arrow(ax, (4.5, 3.6), (5.1, 3.6))

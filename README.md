@@ -92,13 +92,10 @@ First, each operation is cut into many small instructions, each covering one til
 
 Second, instructions wait on each other through counters in global memory. When an instruction finishes, it adds one to its counter, and an instruction that needs that output waits until the counter is full. We keep the counters fine-grained so work starts as soon as its own inputs are ready: attention for one head group starts once that group's q, k and v are done, and the next block's norm on 128 rows starts once those rows' FC2 is done, without waiting for the whole block.
 
-Third, each SM gets its own queue and runs it in order. For the DiT, we build the queues by simulating the 188 SMs with a measured cost for each kind of instruction: whenever a simulated SM is free, it takes the ready instruction with the longest path to the end of the launch. The video decoder simply deals its instructions out round robin, which keeps the W2 tiles that read the same rows running side by side, so they share those rows in L2. To keep building fast, we only build the first two blocks and copy the second block's queues for every later block.
-
-![](img/dit_bubbles.png)
-Four 832x480 DiT blocks in one launch, where white means an SM is waiting. Queues built wave by wave (top) leave the SMs idle 3.4% of the time, and the simulated queues (bottom) 2.1%.
+Third, each SM gets its own queue and runs it in order. To keep building fast, we only build the first two blocks and copy the second block's queues for every later block.
 
 ![](img/dec_bubbles.png)
-All 26 decoder blocks of one 832x480 decoder call (12 tiles) in one launch. Round robin leaves the SMs idle 3.4% of the time, and copying block 1's queues for the later blocks (bottom) costs only 1.2 ms more.
+All 26 decoder blocks of one 832x480 decoder call (12 tiles) in one launch, where white means an SM is waiting. With round-robin queues the SMs are idle 3.4% of the time, and copying block 1's queues for the later blocks (bottom) costs only 1.2 ms more.
 
 
 # Final Performance Analysis
@@ -135,7 +132,7 @@ Getting from there to the final 41.4 ms took these changes:
 * **No padding rows**: the linears only run on rows that hold tokens, 19.5% fewer rows at 832x480.
 * **Sparse attention**: the two halves of a query block run as separate streams, and each stream skips the keys that none of its rows select.
 * **Fewer ops**: the attention quantize also does the pooling for sparse attention, so the pool op is gone.
-* **Fewer bubbles and launches**: the finer waits and simulated queues from Part 2, then all 50 blocks of a step in one launch, and finally the whole request in one launch.
+* **Fewer bubbles and launches**: the finer waits from Part 2, then all 50 blocks of a step in one launch, and finally the whole request in one launch.
 
 ### Video decoder
 
