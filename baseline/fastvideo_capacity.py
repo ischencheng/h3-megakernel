@@ -11,7 +11,9 @@ OUT = Path(os.environ.get("OUT_DIR", "out"))
 MODEL = "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer"
 REVISION = "9d0d0d3ae69365aded83fab5562f00f9f06c12aa"
 
-PROMPT = "A red fox runs through fresh snow at dawn, with pawsteps, winter wind and distant birds."
+PROMPT = ('A chef in a white apron chops ripe red tomatoes on a wooden cutting board in a warm, busy kitchen, '
+          'with steam rising from a pot on the stove behind them. They look up and say, "Put these in the pot." '
+          'No other dialogue.')
 
 
 class PeakMemory(threading.Thread):

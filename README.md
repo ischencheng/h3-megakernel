@@ -10,13 +10,7 @@ See more detailed explanation and motivations below the following graphs
 
 ### Our megakernel serves FastH3 8-Step NVFP4 34% faster than [FastVideo](https://github.com/hao-ai-lab/FastVideo)
 ![](img/final_chart/request_1344x768.png)
-One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
 
-A key result was that running operations together as a megakernel allowed for more fine grained control, with many benefits realized from fusing multiple operations and from overlap between operations, which is shown clearly in the below chart
-
-![](img/final_chart/bubbles_final_768.png)
-![](img/final_chart/dec_bubbles_final_768.png)
-One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
 See a video generated from our megakernel side-by-side with one generated from FastVideo 
@@ -99,22 +93,35 @@ Second, instructions wait on each other through counters in global memory. When 
 
 # Final Performance Analysis
 
-![](img/final_chart/request_1344x768.png)
-A whole 1344x768 request with all 8 denoising steps and the video decoder in one megakernel launch: 23.10 s against FastVideo's 31.02 s, 1.34x faster. Both come from the same run, each after a warmup request. The first request with our megakernel also builds the instructions, which takes 21 s.
+For more detailed performance analysis, we find it easiest to restrict focus to one piece of our broader megakernel launch. For the example below, we will talk about a single transformer block within the DiT. This piece is quite significant and contains several distinct operations equivalent to 106 individual kernel launches in FastVideo.
+
+In the below chart, you can see profiling on the timing of these individual kernels which was taken from nsys for FastVideo. They often wait for the previous kernel to finish, and there are a lot of dependencies in the operation (not fine-grained control for individual tiles or pieces of the input). Below that, you can see the result of the heavy work that we put into our Megakernel. On the left hand side, the individual SMs are listed. As they have a specific set of operations assigned to them which are only potentially dependent on specific previous tiles for their input, they can begin executing immediately even when previous instructions haven't finished across all individual SMs. We also found lots of timing improvement for reducing the number of operations we have compared to FastVideo's number of kernel launches, as new operations are only really needed for things with dependencies to previous calculations which span a large portion of the input. For example, a normalization, modulation, and quantization can all easily be in one operation, as they are applying multiple changes to the same values. This is our `NORM_MOD_QUANT` operation.
+
+![](img/final_chart/bubbles_final_768.png)
+
+In the below chart, we also broke out where this speedup truly comes from. In some cases, we used more efficient implementations of our operations than FastVideo. A notable example was that FastVideo was not optimizated for 188 SMs and had hardcoded 170 in sparse attention, which cost them some performance. These type of speedups are labeled under faster kernels and are not direct speedups from our megakernel thesis. However, fused kernels represents a significant performance improvement. Running multiple kernels together as one operation is a core benefit of using our megakernel framework, as we were encouraged to think about reducing the number of times we need to load data into the shared pages from globals using our framework. Lastly, the coolest improvement, which was the megakernel scheduler allowing us to have more overlaps between separate unfused operations, was a relatively smaller portion of the speed up. This is largely due to SM throughput already being quite high on FastVideo, which reduces the total potential for these kind of speedups. Nonetheless, one block saw 0.2ms speedup from avoiding kernel launches, 1.2ms speedup from overlap between ops, and also an additional 1.5ms speedup in other, which includes removing the need for a specific block organization kernel, as that is handled by how the blocks are scheduled on the SMs.
+
+![](img/final_chart/attr_chart_singleblock.png)
+
+Similar performance improvements were also found in a decoder step, which is also a transformer architecture. It just uses slightly different operations than the diffusion transformer denoising steps, but the core thesis and areas of speedup are similar as shown below.
+
+![](img/final_chart/dec_bubbles_final_768.png)
+
+The project on aggregate consists of many pieces of the above two components together. In total, 400 DiT blocks and 23 video decoder blocks, all with the gains as shown above.
+
+![](img/final_chart/stacked_total.png)
+
+One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
+
+A key result was that running operations together as a megakernel allowed for more fine grained control, with many benefits realized from fusing multiple operations and from overlap between operations, which is shown clearly in the below chart
+
+
+One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
+
 
 ![](img/final_chart/cumulative_block_final.png)
 The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
 
-![](img/final_chart/attr_chart_singleblock.png)
-Where the 23.3 ms saved on one DiT block at 1344x768 come from.
-
-![](img/final_chart/dec_cumulative_block_final.png)
-The final decoder block takes 16.0 ms against 24.2 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own, while decoder attention is still 0.7 ms slower.
-
-![](img/final_chart/dec_attr_chart_singleblock.png)
-Where the 8.2 ms saved on one decoder block at 1344x768 come from.
-
-Fusing ops together saves the most in both blocks: 13.2 ms in the DiT and 9.8 ms in the decoder. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still 2.2 ms slower than FastVideo's, so fusion carries all of the gain.
 
 # Iterations and Improvements
 
@@ -187,17 +194,26 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
     - `include/megakernel.cuh` contains the only `__global__` kernel function - this is the megakernel aspect! 
     - `include/noop.cuh` defines the class structure for an operation. Think of what would typically be its own kernel launch as an operation instead, which SMs execute in turn as part of the megakernel.
     - See repo root `README` for explanation of each role within an operation. There are 12 roles / warps defined in an operation
-    - 
 
 - `src/ops` contains a derived class for each operation which is required to serve the Minimax H3 model. They are scheduled in the order which they are required to execute a single block. 
     - `add_one.cuh`: This was a test to learn how to write an operation in this format. It uses the kittens (add repo here) 
-    - `norm_mod_quant.cuh`
-    - `gemm.cuh`
-        - Contains multiple OPCODES: 
-    - `vsa_pool`
-    - `vsa_select`
-    - `attn_quant`
-    - 
+
+| Header | Opcode(s) |
+|---|---|
+| `add_one.cuh` | `OPCODE_ADD_ONE` |
+| `norm_mod_quant.cuh` | `OPCODE_NORM_MOD_QUANT` |
+| `gemm.cuh` | `OPCODE_GEMM`, `OPCODE_GEMM_QKV`, `OPCODE_GEMM_OUT`, `OPCODE_GEMM_FC1`, `OPCODE_GEMM_FC2` |
+| `vsa_pool.cuh` | `OPCODE_VSA_POOL` |
+| `attn_quant.cuh` | `OPCODE_ATTN_QUANT` |
+| `vsa_select.cuh` | `OPCODE_VSA_SELECT` |
+| `attn_sparse.cuh` | `OPCODE_ATTN_SPARSE` |
+| `attn_gate.cuh` | `OPCODE_ATTN_GATE` |
+| `dec_rowquant.cuh` | `OPCODE_DEC_ROWQUANT` |
+| `dec_gemm.cuh` | `OPCODE_DEC_GEMM` |
+| `dec_attn.cuh` | `OPCODE_DEC_ATTN` |
+| `dit_head.cuh` | `OPCODE_DIT_HEAD` |
+| `dec_input.cuh` | `OPCODE_DEC_INPUT` |
+| `dit_step.cuh` | `OPCODE_DIT_STEP` |
 
 # Glossary
 

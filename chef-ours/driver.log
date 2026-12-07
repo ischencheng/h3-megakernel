@@ -1,0 +1,348 @@
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py:4156: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell/moe_w4a16_kernel.py:2893: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:29: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:31: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/utils.py:34: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:968: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  a_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/hopper/contiguous_grouped_gemm_finalize_fusion.py:970: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  b_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:410: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  capacity = cutlass.utils.SmemAllocator.capacity_in_bytes() - cls.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:332: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:225: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  assert self.smem_bytes <= cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_kernel_builder.py:259: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  > cutlass.utils.SmemAllocator.capacity_in_bytes()
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/kernel_moe_mxfp8_mxfp4_fc2_finalize.py:68: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator.capacity_in_bytes is deprecated; use cutlass.memory.SmemAllocator.capacity_in_bytes instead. It will be removed in a future release.
+  cutlass.utils.SmemAllocator.capacity_in_bytes() - Sm12xGemmConfig.MBAR_RESERVE
+/usr/local/lib/python3.12/site-packages/flashinfer/fused_moe/cute_dsl/blackwell_sm12x/_moe_utils/moe_epilogue.py:376: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  cutlass.utils.LayoutEnum.COL_MAJOR, out_dtype, tile[0]
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:447: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  epi_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_blackwell.py:2690: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/cute_dsl/low_latency_blockscaled_gemm.py:120: DSLDeprecationWarning: cutlass.utils.smem_allocator.get_smem_capacity_in_bytes is deprecated; use cutlass.memory.get_smem_capacity_in_bytes instead. It will be removed in a future release.
+  _SMEM_CAPACITY_BYTES = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/grouped_gemm_masked_rubin.py:218: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  c_layout: utils.LayoutEnum,
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_chunked.py:95: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/collective_store_tma.py:6: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_sm120.py:9: DSLDeprecationWarning: cutlass.utils.tensormap_manager.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py:55: DSLDeprecationWarning: cutlass.utils.TensorMapUpdateMode is deprecated; use cutlass.tensor_utils.TensorMapUpdateMode instead. It will be removed in a future release.
+  from cutlass.utils import TensorMapManager, TensorMapUpdateMode
+/usr/local/lib/python3.12/site-packages/flashinfer/cute_dsl/availability.py:136: DSLDeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.
+  from cutlass.base_dsl.arch import Arch
+INFO 12-07 04:24:07.693 [__init__.py:47] CUDA is available
+GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB, 620.70.06
+INFO 12-07 04:24:09.536 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:24:09.537 [uniproc_executor.py:60] Initializing UniprocExecutor with master port: 34985
+INFO 12-07 04:24:09.759 [parallel_state.py:955] Initializing distributed environment with world_size=1, device=cuda:0
+INFO 12-07 04:24:09.759 [parallel_state.py:755] Using nccl backend for CUDA platform
+[W1207 04:24:09.132844315 ProcessGroupNCCL.cpp:1001] Warning: TORCH_NCCL_AVOID_RECORD_STREAMS is the default now, this environment variable is thus deprecated. (function operator())
+INFO 12-07 04:24:09.776 [__init__.py:39] Building pipeline of type: basic
+INFO 12-07 04:24:09.777 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:24:09.777 [registry.py:1320] Pinned pipeline class name MiniMaxH3ModularPipeline
+INFO 12-07 04:24:09.777 [pipeline_registry.py:153] Loading pipelines for types: ['basic']
+INFO 12-07 04:24:09.934 [pipeline_registry.py:195] Loaded 54 pipeline classes across 1 types
+INFO 12-07 04:24:09.934 [utils.py:544] Model already exists locally at /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa
+INFO 12-07 04:24:09.934 [__init__.py:56] Model path: /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa
+INFO 12-07 04:24:09.934 [profiler.py:198] Torch profiler disabled; returning no-op controller
+INFO 12-07 04:24:09.934 [composed_pipeline_base.py:172] Loading pipeline modules...
+INFO 12-07 04:24:09.934 [minimax_h3_pipeline.py:470] MiniMax-H3 sequential module load auto=False (unified_memory=False)
+INFO 12-07 04:24:09.934 [utils.py:544] Model already exists locally at /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa
+INFO 12-07 04:24:09.935 [composed_pipeline_base.py:485] Model path: /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa
+INFO 12-07 04:24:09.935 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:24:09.936 [composed_pipeline_base.py:556] Loading pipeline modules from config: {'_class_name': 'MiniMaxH3ModularPipeline', '_diffusers_version': '0.36.0.dev0', '_blocks_class_name': 'MiniMaxH3Blocks', 'text_encoder': ['transformers', 'Qwen3VLForConditionalGeneration', {'type_hint': ['transformers', 'Qwen3VLForConditionalGeneration'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'text_encoder', 'variant': None, 'revision': None}], 'tokenizer': ['transformers', 'Qwen2TokenizerFast', {'type_hint': ['transformers', 'Qwen2TokenizerFast'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'tokenizer', 'variant': None, 'revision': None}], 'processor': ['transformers', 'Qwen3VLProcessor', {'type_hint': ['transformers', 'Qwen3VLProcessor'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'processor', 'variant': None, 'revision': None}], 'vae': ['diffusers', 'AutoencoderKLMiniMaxH3', {'type_hint': ['diffusers', 'AutoencoderKLMiniMaxH3'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'vae', 'variant': None, 'revision': None}], 'audio_vae': ['diffusers', 'AutoencoderKLMiniMaxH3Audio', {'type_hint': ['diffusers', 'AutoencoderKLMiniMaxH3Audio'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'audio_vae', 'variant': None, 'revision': None}], 'transformer': ['diffusers', 'MiniMaxH3Transformer3DModel', {'type_hint': ['diffusers', 'MiniMaxH3Transformer3DModel'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'transformer', 'variant': None, 'revision': None}], 'scheduler': ['diffusers', 'MiniMaxH3Scheduler', {'type_hint': ['diffusers', 'MiniMaxH3Scheduler'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'scheduler', 'variant': None, 'revision': None}], 'audio_scheduler': ['diffusers', 'MiniMaxH3Scheduler', {'type_hint': ['diffusers', 'MiniMaxH3Scheduler'], 'pretrained_model_name_or_path': 'MiniMaxAI/MiniMax-H3', 'subfolder': 'audio_scheduler', 'variant': None, 'revision': None}]}
+INFO 12-07 04:24:09.936 [composed_pipeline_base.py:595] Loading required modules: ['text_encoder', 'tokenizer', 'processor', 'vae', 'audio_vae', 'transformer', 'scheduler', 'audio_scheduler']
+INFO 12-07 04:24:09.936 [composed_pipeline_base.py:600] Skipping non-module config entry _blocks_class_name=MiniMaxH3Blocks
+INFO 12-07 04:24:09.936 [component_loader.py:1659] Loading text_encoder using transformers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/text_encoder
+INFO 12-07 04:24:09.936 [component_loader.py:333] HF Model config: {'architectures': ['Qwen3VLForConditionalGeneration'], 'image_token_id': 151655, 'text_config': {'attention_bias': False, 'attention_dropout': 0.0, 'bos_token_id': 151643, 'dtype': 'bfloat16', 'eos_token_id': 151645, 'head_dim': 128, 'hidden_act': 'silu', 'hidden_size': 5120, 'initializer_range': 0.02, 'intermediate_size': 25600, 'max_position_embeddings': 262144, 'model_type': 'qwen3_vl_text', 'num_attention_heads': 64, 'num_hidden_layers': 64, 'num_key_value_heads': 8, 'rms_norm_eps': 1e-06, 'rope_scaling': {'mrope_interleaved': True, 'mrope_section': [24, 20, 20], 'rope_type': 'default'}, 'rope_theta': 5000000, 'use_cache': True, 'vocab_size': 151936}, 'tie_word_embeddings': False, 'video_token_id': 151656, 'vision_config': {'deepstack_visual_indexes': [8, 16, 24], 'depth': 27, 'hidden_act': 'gelu_pytorch_tanh', 'hidden_size': 1152, 'in_channels': 3, 'initializer_range': 0.02, 'intermediate_size': 4304, 'model_type': 'qwen3_vl', 'num_heads': 16, 'num_position_embeddings': 2304, 'out_hidden_size': 5120, 'patch_size': 16, 'spatial_merge_size': 2, 'temporal_patch_size': 2}, 'vision_end_token_id': 151653, 'vision_start_token_id': 151652, 'num_hidden_layers_override': 50, 'quantization_config': {'quant_method': 'nvfp4', 'activation_scheme': 'dynamic', 'fmt': 'e2m1', 'group_size': 16, 'scale_fmt': 'e4m3', 'scale_layout': '128x4', 'modules_to_not_convert': ['model.visual', 'lm_head'], 'producer': {'converter': 'convert_minimax_h3_text_encoder_nvfp4.py', 'flashinfer': '0.7.1rc2', 'kept_language_layers': 50}}}
+INFO 12-07 04:24:09.966 [component_loader.py:430] Selected serialized nvfp4 text-encoder checkpoint execution from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/text_encoder
+
+Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+
+Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:01<00:03,  1.03s/it]
+
+Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:01<00:01,  1.06it/s]
+
+Loading safetensors checkpoint shards:  75% Completed | 3/4 [00:02<00:00,  1.10it/s]
+
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:03<00:00,  1.17it/s]
+
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:03<00:00,  1.13it/s]
+
+INFO 12-07 04:24:18.772 [component_loader.py:482] Loading weights took 3.55 seconds
+INFO 12-07 04:24:20.832 [component_loader.py:498] Validated 350 serialized nvfp4 text-encoder linears
+INFO 12-07 04:24:20.840 [composed_pipeline_base.py:655] Loaded module text_encoder from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/text_encoder
+INFO 12-07 04:24:20.840 [component_loader.py:1659] Loading tokenizer using transformers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/tokenizer
+INFO 12-07 04:24:20.840 [component_loader.py:700] Loading tokenizer from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/tokenizer
+INFO 12-07 04:24:21.045 [component_loader.py:798] Loaded tokenizer: Qwen2Tokenizer
+INFO 12-07 04:24:21.045 [composed_pipeline_base.py:655] Loaded module tokenizer from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/tokenizer
+INFO 12-07 04:24:21.045 [component_loader.py:1659] Loading processor using transformers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/processor
+INFO 12-07 04:24:21.045 [component_loader.py:631] Loading processor from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/processor
+[ERROR] `min_frames` is part of Qwen3VLVideoProcessorInitKwargs, but not documented. Make sure to add it to the docstring of the function in /usr/local/lib/python3.12/site-packages/transformers/models/qwen3_vl/video_processing_qwen3_vl.py.
+[ERROR] `max_frames` is part of Qwen3VLVideoProcessorInitKwargs, but not documented. Make sure to add it to the docstring of the function in /usr/local/lib/python3.12/site-packages/transformers/models/qwen3_vl/video_processing_qwen3_vl.py.
+INFO 12-07 04:24:21.274 [component_loader.py:636] Loaded processor: Qwen3VLProcessor
+INFO 12-07 04:24:21.274 [composed_pipeline_base.py:655] Loaded module processor from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/processor
+INFO 12-07 04:24:21.274 [component_loader.py:1659] Loading vae using diffusers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/vae
+WARNING 12-07 04:24:21.754 [selector.py:318] Requested attention backend VIDEO_SPARSE_ATTN_H3 is not supported by this layer; supported backends are ['TORCH_SDPA', 'FLASH_ATTN']. Falling back to automatic selection.
+INFO 12-07 04:24:21.754 [cuda.py:174] Trying FASTVIDEO_ATTENTION_BACKEND=None
+INFO 12-07 04:24:21.754 [cuda.py:175] Selected backend: None
+INFO 12-07 04:24:21.755 [cuda.py:332] Cannot use FlashAttention-2 backend because the flash_attn package is not found. Make sure that flash_attn was built and installed (on by default).
+INFO 12-07 04:24:21.755 [cuda.py:339] Using Torch SDPA backend.
+INFO 12-07 04:24:27.700 [minimax_h3_int8_convrot.py:336] Overlaid MiniMax-H3 int8-convrot VAE decoder: 156 linears from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/vae/minimax_h3_video_vae_int8_convrot.safetensors
+INFO 12-07 04:24:27.728 [composed_pipeline_base.py:655] Loaded module vae from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/vae
+INFO 12-07 04:24:27.728 [component_loader.py:1659] Loading audio_vae using diffusers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/audio_vae
+/usr/local/lib/python3.12/site-packages/torch/nn/utils/weight_norm.py:144: FutureWarning: `torch.nn.utils.weight_norm` is deprecated in favor of `torch.nn.utils.parametrizations.weight_norm`.
+  WeightNorm.apply(module, name, dim)
+INFO 12-07 04:24:28.272 [composed_pipeline_base.py:655] Loaded module audio_vae from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/audio_vae
+INFO 12-07 04:24:28.273 [component_loader.py:1659] Loading transformer using diffusers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer
+INFO 12-07 04:24:28.273 [component_loader.py:1229] transformer cls_name: MiniMaxH3Transformer3DModel
+INFO 12-07 04:24:28.340 [component_loader.py:1296] Loading model from 6 safetensors files: ['/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00001-of-00006.safetensors', '/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00002-of-00006.safetensors', '/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00003-of-00006.safetensors', '/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00004-of-00006.safetensors', '/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00005-of-00006.safetensors', '/__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/diffusion_pytorch_model-00006-of-00006.safetensors']
+INFO 12-07 04:24:28.340 [component_loader.py:1305] Loading model from MiniMaxH3Transformer3DModel, default_dtype: torch.bfloat16
+INFO 12-07 04:24:28.340 [component_loader.py:1329] Worker 0 transformer attention backend: VIDEO_SPARSE_ATTN_H3
+INFO 12-07 04:24:28.349 [fsdp_load.py:413] Loading model with default_dtype: torch.bfloat16
+INFO 12-07 04:24:28.350 [minimax_h3.py:882] MiniMax H3 inference fusions enabled: modulate,qknorm_rope,swiglu (CUDA inference-only; grad-enabled forwards fall back to eager; torch.compile captures opaque custom-op boundaries).
+WARNING 12-07 04:24:28.352 [selector.py:318] Requested attention backend VIDEO_SPARSE_ATTN_H3 is not supported by this layer; supported backends are ['TORCH_SDPA', 'FLASH_ATTN', 'ATTN_QAT_INFER']. Falling back to automatic selection.
+INFO 12-07 04:24:28.352 [cuda.py:174] Trying FASTVIDEO_ATTENTION_BACKEND=None
+INFO 12-07 04:24:28.352 [cuda.py:175] Selected backend: None
+INFO 12-07 04:24:28.352 [cuda.py:332] Cannot use FlashAttention-2 backend because the flash_attn package is not found. Make sure that flash_attn was built and installed (on by default).
+INFO 12-07 04:24:28.352 [cuda.py:339] Using Torch SDPA backend.
+INFO 12-07 04:24:28.353 [cuda.py:174] Trying FASTVIDEO_ATTENTION_BACKEND=None
+INFO 12-07 04:24:28.353 [cuda.py:175] Selected backend: AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3
+INFO 12-07 04:24:28.354 [cuda.py:249] Using MiniMax-H3 Video Sparse Attention backend.
+INFO 12-07 04:24:28.378 [fsdp_load.py:497] Loading transformer weights with to_cpu=True
+
+Loading safetensors checkpoint shards:   0% Completed | 0/6 [00:00<?, ?it/s]
+
+Loading safetensors checkpoint shards:  33% Completed | 2/6 [00:00<00:00, 16.09it/s]
+
+Loading safetensors checkpoint shards:  83% Completed | 5/6 [00:00<00:00, 22.20it/s]
+
+Loading safetensors checkpoint shards: 100% Completed | 6/6 [00:00<00:00, 24.39it/s]
+
+INFO 12-07 04:24:35.289 [fsdp_load.py:1168] Deferred 350 NVFP4 linear weights to the packed DiT export (transformer_blocks.*.attn.to_gate_compress.weight x50, transformer_blocks.*.attn.to_k.weight x50, transformer_blocks.*.attn.to_out.weight x50, transformer_blocks.*.attn.to_q.weight x50, transformer_blocks.*.attn.to_v.weight x50, transformer_blocks.*.ff.fc_in.weight x50, transformer_blocks.*.ff.fc_out.weight x50)
+INFO 12-07 04:24:37.982 [nvfp4_config.py:972] Loaded MiniMax-H3 NVFP4 DiT export: 350 linears from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer/nvfp4_weights.safetensors
+INFO 12-07 04:24:37.987 [fsdp_load.py:193] NVFP4 packed export already populated; skipping runtime weight conversion
+INFO 12-07 04:24:37.987 [component_loader.py:1382] Loaded model with 13.86B parameters
+INFO 12-07 04:24:37.989 [composed_pipeline_base.py:655] Loaded module transformer from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/transformer
+INFO 12-07 04:24:37.989 [component_loader.py:1659] Loading scheduler using diffusers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/scheduler
+INFO 12-07 04:24:37.992 [composed_pipeline_base.py:655] Loaded module scheduler from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/scheduler
+INFO 12-07 04:24:37.992 [component_loader.py:1659] Loading audio_scheduler using diffusers from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/audio_scheduler
+INFO 12-07 04:24:37.993 [composed_pipeline_base.py:655] Loaded module audio_scheduler from /__modal/volumes/vo-0X9zpwRmve1cFpVPfNPlVZ/hf/hub/models--FastVideo--FastVideo-FastH3-8-Step-V2-NVFP4-Consumer/snapshots/9d0d0d3ae69365aded83fab5562f00f9f06c12aa/audio_scheduler
+INFO 12-07 04:24:37.993 [lora_pipeline.py:268] trainable_transformer_modules: dict_keys(['transformer'])
+INFO 12-07 04:24:37.993 [__init__.py:61] Pipelines instantiated
+loaded in 28s, peak 55604 MiB, resident 57204 MiB
+INFO 12-07 04:25:21.246 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:25:21.247 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:25:21.247 [video_generator.py:898] 
+INFO 12-07 04:25:21.247 [video_generator.py:898]                       height: 768
+INFO 12-07 04:25:21.247 [video_generator.py:898]                        width: 1344
+INFO 12-07 04:25:21.247 [video_generator.py:898]                 video_length: 124
+INFO 12-07 04:25:21.247 [video_generator.py:898]                       prompt: A chef in a white apron chops ripe red tomatoes on a wooden cutting board in a warm, busy kitchen, with steam rising from a pot on the stove behind them. They look up and say, "Put these in the pot." No other dialogue.
+INFO 12-07 04:25:21.247 [video_generator.py:898]                       image_path: None
+INFO 12-07 04:25:21.247 [video_generator.py:898]                   neg_prompt: 
+INFO 12-07 04:25:21.247 [video_generator.py:898]                         seed: 1101
+INFO 12-07 04:25:21.247 [video_generator.py:898]                  infer_steps: 9
+INFO 12-07 04:25:21.247 [video_generator.py:898]        num_videos_per_prompt: 1
+INFO 12-07 04:25:21.247 [video_generator.py:898]               guidance_scale: 1.0
+INFO 12-07 04:25:21.247 [video_generator.py:898]                     n_tokens: 499968
+INFO 12-07 04:25:21.247 [video_generator.py:898]                   flow_shift: None
+INFO 12-07 04:25:21.247 [video_generator.py:898]      embedded_guidance_scale: None
+INFO 12-07 04:25:21.247 [video_generator.py:898]                   save_video: True
+INFO 12-07 04:25:21.247 [video_generator.py:898]                   output_path: /cache/runs/chef-ours/1344x768-warmup.mp4
+INFO 12-07 04:25:21.247 [video_generator.py:898]         
+INFO 12-07 04:25:21.249 [minimax_h3_pipeline.py:181] MiniMax-H3 geometry from config: patch_size=(1, 2, 2) spatial_compression_ratio=16 latent_channels=24
+INFO 12-07 04:25:21.250 [minimax_h3_pipeline.py:441] FastH3 checkpoint schedule: 8 transformer forwards, DMD rungs=[999, 874, 749, 624, 500, 375, 250, 125], video/audio shifts=10.0/3.0
+INFO 12-07 04:25:21.974 [composed_pipeline_base.py:223] Running prepare_for_compile for vae
+INFO 12-07 04:25:21.977 [composed_pipeline_base.py:233] Enabled torch.compile for 1 submodules in vae via _compile_conditions with kwargs={}
+INFO 12-07 04:25:21.977 [composed_pipeline_base.py:363] Torch Compile enabled for VAE
+INFO 12-07 04:25:21.977 [composed_pipeline_base.py:402] Creating pipeline stages...
+INFO 12-07 04:25:21.977 [minimax_h3_pipeline.py:470] MiniMax-H3 sequential module load auto=False (unified_memory=False)
+INFO 12-07 04:25:21.977 [minimax_h3_pipeline.py:470] MiniMax-H3 sequential module load auto=False (unified_memory=False)
+INFO 12-07 04:25:21.978 [composed_pipeline_base.py:787] Running pipeline stages: dict_keys(['input_preparation_stage', 'conditioning_stage', 'latent_preparation_stage', 'denoising_stage', 'video_decoding_stage', 'audio_decoding_stage'])
+INFO 12-07 04:25:21.978 [base.py:182] [input_preparation_stage|MiniMaxH3InputPreparationStage] Starting execution
+INFO 12-07 04:25:21.978 [base.py:190] [input_preparation_stage|MiniMaxH3InputPreparationStage] Execution completed in 0.0481799999931809 ms
+INFO 12-07 04:25:21.978 [base.py:193] [input_preparation_stage|MiniMaxH3InputPreparationStage] Memory peak_allocated=55.20 GiB reserved=55.21 GiB resident_after=55.16 GiB
+INFO 12-07 04:25:21.978 [base.py:182] [conditioning_stage|MiniMaxH3ConditioningStage] Starting execution
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:318: DSLDeprecationWarning: cutlass.utils.smem_allocator.get_smem_capacity_in_bytes is deprecated; use cutlass.memory.get_smem_capacity_in_bytes instead. It will be removed in a future release.
+  self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/gemm_mm_fp4_cute_dsl.py:285: DSLDeprecationWarning: cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead.
+  a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/gemm_mm_fp4_cute_dsl.py:286: DSLDeprecationWarning: cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead.
+  b_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:522: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.a_layout = utils.LayoutEnum.from_tensor(a)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:523: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.b_layout = utils.LayoutEnum.from_tensor(b)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:524: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.c_layout = utils.LayoutEnum.from_tensor(c)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:2821: DSLDeprecationWarning: Migrated to examples/CuTeDSL/helpers/static_persistent_tile_scheduler.py (BSD-3). The wheel copy will be removed in a future release.
+  tile_sched_params = utils.PersistentTileSchedulerParams(
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:1120: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator is deprecated; use cutlass.memory.SmemAllocator instead. It will be removed in a future release.
+  smem = cutlass.utils.SmemAllocator()
+warning[DivmodMigration]: The % operator on signed integers will adopt Python modulo semantics in a future release, with the result taking the sign of the divisor. Compile with options="--divmod-semantics=python" to opt in now, or options="--divmod-semantics=legacy" to keep the current behavior. Recompile with options="--warnings" to show source locations and code context.
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:318: DSLDeprecationWarning: cutlass.utils.smem_allocator.get_smem_capacity_in_bytes is deprecated; use cutlass.memory.get_smem_capacity_in_bytes instead. It will be removed in a future release.
+  self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_120")
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/gemm_mm_fp4_cute_dsl.py:285: DSLDeprecationWarning: cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead.
+  a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/gemm_mm_fp4_cute_dsl.py:286: DSLDeprecationWarning: cutlass.cute.AddressSpace is deprecated; use cutlass.AddressSpace instead.
+  b_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:522: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.a_layout = utils.LayoutEnum.from_tensor(a)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:523: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.b_layout = utils.LayoutEnum.from_tensor(b)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:524: DSLDeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+  self.c_layout = utils.LayoutEnum.from_tensor(c)
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:2821: DSLDeprecationWarning: Migrated to examples/CuTeDSL/helpers/static_persistent_tile_scheduler.py (BSD-3). The wheel copy will be removed in a future release.
+  tile_sched_params = utils.PersistentTileSchedulerParams(
+/usr/local/lib/python3.12/site-packages/flashinfer/gemm/kernels/dense_blockscaled_gemm_sm120_b12x.py:1120: DSLDeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator is deprecated; use cutlass.memory.SmemAllocator instead. It will be removed in a future release.
+  smem = cutlass.utils.SmemAllocator()
+warning[DivmodMigration]: The % operator on signed integers will adopt Python modulo semantics in a future release, with the result taking the sign of the divisor. Compile with options="--divmod-semantics=python" to opt in now, or options="--divmod-semantics=legacy" to keep the current behavior. Recompile with options="--warnings" to show source locations and code context.
+warning[DivmodMigration]: The % operator on signed integers will adopt Python modulo semantics in a future release, with the result taking the sign of the divisor. Compile with options="--divmod-semantics=python" to opt in now, or options="--divmod-semantics=legacy" to keep the current behavior. Recompile with options="--warnings" to show source locations and code context.
+INFO 12-07 04:25:30.925 [base.py:190] [conditioning_stage|MiniMaxH3ConditioningStage] Execution completed in 8946.913816999995 ms
+INFO 12-07 04:25:30.926 [base.py:193] [conditioning_stage|MiniMaxH3ConditioningStage] Memory peak_allocated=55.25 GiB reserved=55.26 GiB resident_after=55.24 GiB
+INFO 12-07 04:25:30.926 [base.py:182] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Starting execution
+INFO 12-07 04:25:30.938 [base.py:190] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Execution completed in 12.057334000004971 ms
+INFO 12-07 04:25:30.939 [base.py:193] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Memory peak_allocated=55.26 GiB reserved=55.28 GiB resident_after=55.25 GiB
+INFO 12-07 04:25:30.939 [base.py:182] [denoising_stage|MiniMaxH3DenoisingStage] Starting execution
+INFO 12-07 04:25:30.944 [cuda.py:174] Trying FASTVIDEO_ATTENTION_BACKEND=None
+INFO 12-07 04:25:30.944 [cuda.py:175] Selected backend: AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3
+INFO 12-07 04:25:30.944 [cuda.py:249] Using MiniMax-H3 Video Sparse Attention backend.
+INFO 12-07 04:26:00.229 [base.py:190] [denoising_stage|MiniMaxH3DenoisingStage] Execution completed in 29289.691993999993 ms
+INFO 12-07 04:26:00.229 [base.py:193] [denoising_stage|MiniMaxH3DenoisingStage] Memory peak_allocated=61.67 GiB reserved=62.82 GiB resident_after=56.27 GiB
+INFO 12-07 04:26:00.230 [base.py:182] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Starting execution
+INFO 12-07 04:26:55.888 [base.py:190] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Execution completed in 55657.66965700001 ms
+INFO 12-07 04:26:55.888 [base.py:193] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Memory peak_allocated=66.45 GiB reserved=68.29 GiB resident_after=61.72 GiB
+INFO 12-07 04:26:55.913 [base.py:182] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Starting execution
+INFO 12-07 04:26:56.132 [base.py:190] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Execution completed in 218.89011999999752 ms
+INFO 12-07 04:26:56.132 [base.py:193] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Memory peak_allocated=62.07 GiB reserved=68.30 GiB resident_after=61.96 GiB
+INFO 12-07 04:26:56.133 [video_generator.py:1025] Generated successfully in 94.89 seconds
+INFO 12-07 04:26:56.160 [video_generator.py:1073] PostDecodeFrameProcessStage completed in 0.027 s
+INFO 12-07 04:26:56.538 [video_generator.py:1442] Wrote frames to ffmpeg stdin in 0.371 s
+INFO 12-07 04:26:56.597 [video_generator.py:1147] Saved video to /cache/runs/chef-ours/1344x768-warmup.mp4
+INFO 12-07 04:26:56.597 [video_generator.py:1149] VideoSaveStage completed in 0.436 s
+INFO 12-07 04:26:56.597 [video_generator.py:1152] AudioMuxStage completed in 0.000 s
+INFO 12-07 04:26:56.597 [video_generator.py:1157] End-to-end latency: 95.35 seconds
+{"shape": "1344x768", "rep": 0, "client_s": 95.35283136367798, "peak_mib": 70744, "generation_s": 94.88569761399998, "reported_peak_mb": 63447.3642578125, "video_path": "/cache/runs/chef-ours/1344x768-warmup.mp4", "stages": {"input_preparation_stage": 4.81799999931809e-05, "conditioning_stage": 8.946913816999995, "latent_preparation_stage": 0.012057334000004971, "denoising_stage": 29.289691993999995, "video_decoding_stage": 55.657669657000014, "audio_decoding_stage": 0.21889011999999752, "PostDecodeFrameProcessStage": 0.027051736000004212, "VideoSaveStage": 0.436415702000005, "AudioMuxStage": 0.0}, "streams": [{"codec_name": "h264", "width": 1344, "height": 768, "nb_frames": "124"}, {"codec_name": "aac", "sample_rate": "32000", "channels": 2, "nb_frames": "163"}], "arm": "fastvideo", "decode_clip_calls": 7, "decode_clip_ms_total": 19418.940002441406, "check_s": 0.0, "checks": [], "dit_launches": 0, "dit_blocks_ms": [], "dit_build_s": 0.0, "dit_checks": [], "vae_checks": [], "dit_ms_total": 0, "client_s_without_checks": 95.35283136367798}
+INFO 12-07 04:26:56.855 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:26:56.855 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:26:56.856 [video_generator.py:898] 
+INFO 12-07 04:26:56.856 [video_generator.py:898]                       height: 768
+INFO 12-07 04:26:56.856 [video_generator.py:898]                        width: 1344
+INFO 12-07 04:26:56.856 [video_generator.py:898]                 video_length: 124
+INFO 12-07 04:26:56.856 [video_generator.py:898]                       prompt: A chef in a white apron chops ripe red tomatoes on a wooden cutting board in a warm, busy kitchen, with steam rising from a pot on the stove behind them. They look up and say, "Put these in the pot." No other dialogue.
+INFO 12-07 04:26:56.856 [video_generator.py:898]                       image_path: None
+INFO 12-07 04:26:56.856 [video_generator.py:898]                   neg_prompt: 
+INFO 12-07 04:26:56.856 [video_generator.py:898]                         seed: 1101
+INFO 12-07 04:26:56.856 [video_generator.py:898]                  infer_steps: 9
+INFO 12-07 04:26:56.856 [video_generator.py:898]        num_videos_per_prompt: 1
+INFO 12-07 04:26:56.856 [video_generator.py:898]               guidance_scale: 1.0
+INFO 12-07 04:26:56.856 [video_generator.py:898]                     n_tokens: 499968
+INFO 12-07 04:26:56.856 [video_generator.py:898]                   flow_shift: None
+INFO 12-07 04:26:56.856 [video_generator.py:898]      embedded_guidance_scale: None
+INFO 12-07 04:26:56.856 [video_generator.py:898]                   save_video: True
+INFO 12-07 04:26:56.856 [video_generator.py:898]                   output_path: /cache/runs/chef-ours/1344x768-final.mp4
+INFO 12-07 04:26:56.856 [video_generator.py:898]         
+INFO 12-07 04:26:56.856 [minimax_h3_pipeline.py:470] MiniMax-H3 sequential module load auto=False (unified_memory=False)
+INFO 12-07 04:26:56.856 [composed_pipeline_base.py:787] Running pipeline stages: dict_keys(['input_preparation_stage', 'conditioning_stage', 'latent_preparation_stage', 'denoising_stage', 'video_decoding_stage', 'audio_decoding_stage'])
+INFO 12-07 04:26:56.857 [base.py:182] [input_preparation_stage|MiniMaxH3InputPreparationStage] Starting execution
+INFO 12-07 04:26:56.857 [base.py:190] [input_preparation_stage|MiniMaxH3InputPreparationStage] Execution completed in 0.05326000001559805 ms
+INFO 12-07 04:26:56.857 [base.py:193] [input_preparation_stage|MiniMaxH3InputPreparationStage] Memory peak_allocated=61.96 GiB reserved=68.30 GiB resident_after=61.96 GiB
+INFO 12-07 04:26:56.857 [base.py:182] [conditioning_stage|MiniMaxH3ConditioningStage] Starting execution
+INFO 12-07 04:26:56.942 [base.py:190] [conditioning_stage|MiniMaxH3ConditioningStage] Execution completed in 84.48601700001745 ms
+INFO 12-07 04:26:56.942 [base.py:193] [conditioning_stage|MiniMaxH3ConditioningStage] Memory peak_allocated=61.97 GiB reserved=68.31 GiB resident_after=61.96 GiB
+INFO 12-07 04:26:56.942 [base.py:182] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Starting execution
+INFO 12-07 04:26:56.956 [base.py:190] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Execution completed in 13.40753399998107 ms
+INFO 12-07 04:26:56.956 [base.py:193] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Memory peak_allocated=61.99 GiB reserved=68.31 GiB resident_after=61.97 GiB
+INFO 12-07 04:26:56.957 [base.py:182] [denoising_stage|MiniMaxH3DenoisingStage] Starting execution
+final mk memory at prepare: allocated 61.97 GiB, reserved 68.31 GiB
+final mk memory before build_layers: allocated 62.44 GiB, reserved 63.05 GiB
+final mk: FastVideo's block weights now share the launch's copy, 7.07 GiB freed
+final mk memory after build_layers: allocated 73.92 GiB, reserved 75.54 GiB
+final mk memory after build_layers: launch globals hold 18.54 GiB; largest: w_packed 3.59 GiB, w_fc1_packed 3.59 GiB, instructions 2.94 GiB, w_fc2_packed 1.79 GiB, w_out_packed 0.90 GiB, q 0.57 GiB, k 0.57 GiB, v 0.57 GiB, gate 0.57 GiB, attn_out 0.57 GiB, w_scales 0.45 GiB, w_fc1_scales 0.45 GiB
+INFO 12-07 04:27:03.016 [cuda.py:174] Trying FASTVIDEO_ATTENTION_BACKEND=None
+INFO 12-07 04:27:03.016 [cuda.py:175] Selected backend: None
+INFO 12-07 04:27:03.017 [cuda.py:332] Cannot use FlashAttention-2 backend because the flash_attn package is not found. Make sure that flash_attn was built and installed (on by default).
+INFO 12-07 04:27:03.017 [cuda.py:339] Using Torch SDPA backend.
+final mk memory after append_decoder: allocated 86.61 GiB, reserved 91.46 GiB
+final mk memory after set_step_inputs: allocated 79.87 GiB, reserved 80.82 GiB
+final mk memory at the end: launch globals hold 33.03 GiB; largest: w_packed 3.59 GiB, w_fc1_packed 3.59 GiB, instructions 3.54 GiB, dec_x 2.69 GiB, dec_h 2.69 GiB, w_fc2_packed 1.79 GiB, dec_a_ffn 1.34 GiB, dec_q 1.34 GiB, dec_k 1.34 GiB, dec_v 1.34 GiB, dec_w 1.22 GiB, w_out_packed 0.90 GiB
+final mk: 8 steps x 50 blocks, 196 decoder tiles in one launch, 316143 instructions per SM (3628 MiB), built in 20 s, peak 92656 MiB
+INFO 12-07 04:27:38.865 [base.py:190] [denoising_stage|MiniMaxH3DenoisingStage] Execution completed in 41908.003697 ms
+INFO 12-07 04:27:38.865 [base.py:193] [denoising_stage|MiniMaxH3DenoisingStage] Memory peak_allocated=90.48 GiB reserved=80.82 GiB resident_after=79.40 GiB
+INFO 12-07 04:27:38.866 [base.py:182] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Starting execution
+INFO 12-07 04:27:38.949 [base.py:190] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Execution completed in 83.02305899999851 ms
+INFO 12-07 04:27:38.949 [base.py:193] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Memory peak_allocated=81.18 GiB reserved=82.37 GiB resident_after=79.40 GiB
+INFO 12-07 04:27:38.972 [base.py:182] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Starting execution
+INFO 12-07 04:27:39.022 [base.py:190] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Execution completed in 49.78217499999005 ms
+INFO 12-07 04:27:39.022 [base.py:193] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Memory peak_allocated=79.51 GiB reserved=82.37 GiB resident_after=79.39 GiB
+INFO 12-07 04:27:39.024 [video_generator.py:1025] Generated successfully in 42.17 seconds
+INFO 12-07 04:27:39.051 [video_generator.py:1073] PostDecodeFrameProcessStage completed in 0.027 s
+INFO 12-07 04:27:39.415 [video_generator.py:1442] Wrote frames to ffmpeg stdin in 0.361 s
+INFO 12-07 04:27:39.471 [video_generator.py:1147] Saved video to /cache/runs/chef-ours/1344x768-final.mp4
+INFO 12-07 04:27:39.472 [video_generator.py:1149] VideoSaveStage completed in 0.420 s
+INFO 12-07 04:27:39.472 [video_generator.py:1152] AudioMuxStage completed in 0.000 s
+INFO 12-07 04:27:39.472 [video_generator.py:1157] End-to-end latency: 42.62 seconds
+{"shape": "1344x768", "rep": 1, "client_s": 42.61832618713379, "peak_mib": 93638, "generation_s": 42.16782825600001, "reported_peak_mb": 81291.80517578125, "video_path": "/cache/runs/chef-ours/1344x768-final.mp4", "stages": {"input_preparation_stage": 5.326000001559805e-05, "conditioning_stage": 0.08448601700001745, "latent_preparation_stage": 0.01340753399998107, "denoising_stage": 41.908003697, "video_decoding_stage": 0.08302305899999851, "audio_decoding_stage": 0.04978217499999005, "PostDecodeFrameProcessStage": 0.026828307000016594, "VideoSaveStage": 0.42041876199999706, "AudioMuxStage": 0.0}, "streams": [{"codec_name": "h264", "width": 1344, "height": 768, "nb_frames": "124"}, {"codec_name": "aac", "sample_rate": "32000", "channels": 2, "nb_frames": "163"}], "arm": "final", "decode_clip_calls": 7, "decode_clip_ms_total": 58.31228828430176, "check_s": 0.0, "checks": [], "dit_launches": 1, "dit_blocks_ms": [21856.248046875], "dit_build_s": 0.0, "dit_checks": [], "vae_checks": [], "dit_ms_total": 21856.248046875, "client_s_without_checks": 42.61832618713379, "psnr_vs_fastvideo": "14.942453"}
+INFO 12-07 04:27:39.983 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:27:39.983 [utils.py:696] Diffusers version: 0.36.0.dev0
+INFO 12-07 04:27:39.984 [video_generator.py:898] 
+INFO 12-07 04:27:39.984 [video_generator.py:898]                       height: 768
+INFO 12-07 04:27:39.984 [video_generator.py:898]                        width: 1344
+INFO 12-07 04:27:39.984 [video_generator.py:898]                 video_length: 124
+INFO 12-07 04:27:39.984 [video_generator.py:898]                       prompt: A chef in a white apron chops ripe red tomatoes on a wooden cutting board in a warm, busy kitchen, with steam rising from a pot on the stove behind them. They look up and say, "Put these in the pot." No other dialogue.
+INFO 12-07 04:27:39.984 [video_generator.py:898]                       image_path: None
+INFO 12-07 04:27:39.984 [video_generator.py:898]                   neg_prompt: 
+INFO 12-07 04:27:39.984 [video_generator.py:898]                         seed: 1101
+INFO 12-07 04:27:39.984 [video_generator.py:898]                  infer_steps: 9
+INFO 12-07 04:27:39.984 [video_generator.py:898]        num_videos_per_prompt: 1
+INFO 12-07 04:27:39.984 [video_generator.py:898]               guidance_scale: 1.0
+INFO 12-07 04:27:39.984 [video_generator.py:898]                     n_tokens: 499968
+INFO 12-07 04:27:39.984 [video_generator.py:898]                   flow_shift: None
+INFO 12-07 04:27:39.984 [video_generator.py:898]      embedded_guidance_scale: None
+INFO 12-07 04:27:39.984 [video_generator.py:898]                   save_video: True
+INFO 12-07 04:27:39.984 [video_generator.py:898]                   output_path: /cache/runs/chef-ours/1344x768-final_1.mp4
+INFO 12-07 04:27:39.984 [video_generator.py:898]         
+INFO 12-07 04:27:39.985 [minimax_h3_pipeline.py:470] MiniMax-H3 sequential module load auto=False (unified_memory=False)
+INFO 12-07 04:27:39.985 [composed_pipeline_base.py:787] Running pipeline stages: dict_keys(['input_preparation_stage', 'conditioning_stage', 'latent_preparation_stage', 'denoising_stage', 'video_decoding_stage', 'audio_decoding_stage'])
+INFO 12-07 04:27:39.985 [base.py:182] [input_preparation_stage|MiniMaxH3InputPreparationStage] Starting execution
+INFO 12-07 04:27:39.985 [base.py:190] [input_preparation_stage|MiniMaxH3InputPreparationStage] Execution completed in 0.13583000000494394 ms
+INFO 12-07 04:27:39.986 [base.py:193] [input_preparation_stage|MiniMaxH3InputPreparationStage] Memory peak_allocated=79.39 GiB reserved=82.37 GiB resident_after=79.39 GiB
+INFO 12-07 04:27:39.986 [base.py:182] [conditioning_stage|MiniMaxH3ConditioningStage] Starting execution
+INFO 12-07 04:27:40.065 [base.py:190] [conditioning_stage|MiniMaxH3ConditioningStage] Execution completed in 79.0333099999998 ms
+INFO 12-07 04:27:40.065 [base.py:193] [conditioning_stage|MiniMaxH3ConditioningStage] Memory peak_allocated=79.40 GiB reserved=82.37 GiB resident_after=79.39 GiB
+INFO 12-07 04:27:40.066 [base.py:182] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Starting execution
+INFO 12-07 04:27:40.077 [base.py:190] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Execution completed in 10.705674999996972 ms
+INFO 12-07 04:27:40.077 [base.py:193] [latent_preparation_stage|MiniMaxH3LatentPreparationStage] Memory peak_allocated=79.41 GiB reserved=82.37 GiB resident_after=79.40 GiB
+INFO 12-07 04:27:40.077 [base.py:182] [denoising_stage|MiniMaxH3DenoisingStage] Starting execution
+INFO 12-07 04:28:02.066 [base.py:190] [denoising_stage|MiniMaxH3DenoisingStage] Execution completed in 21988.709546999984 ms
+INFO 12-07 04:28:02.067 [base.py:193] [denoising_stage|MiniMaxH3DenoisingStage] Memory peak_allocated=79.45 GiB reserved=82.37 GiB resident_after=79.40 GiB
+INFO 12-07 04:28:02.067 [base.py:182] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Starting execution
+INFO 12-07 04:28:02.137 [base.py:190] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Execution completed in 70.12721500001362 ms
+INFO 12-07 04:28:02.138 [base.py:193] [video_decoding_stage|MiniMaxH3VideoDecodingStage] Memory peak_allocated=81.18 GiB reserved=82.64 GiB resident_after=79.40 GiB
+INFO 12-07 04:28:02.161 [base.py:182] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Starting execution
+INFO 12-07 04:28:02.210 [base.py:190] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Execution completed in 48.133465999995906 ms
+INFO 12-07 04:28:02.210 [base.py:193] [audio_decoding_stage|MiniMaxH3AudioDecodingStage] Memory peak_allocated=79.51 GiB reserved=82.64 GiB resident_after=79.39 GiB
+INFO 12-07 04:28:02.211 [video_generator.py:1025] Generated successfully in 22.23 seconds
+INFO 12-07 04:28:02.238 [video_generator.py:1073] PostDecodeFrameProcessStage completed in 0.027 s
+INFO 12-07 04:28:02.607 [video_generator.py:1442] Wrote frames to ffmpeg stdin in 0.366 s
+INFO 12-07 04:28:02.666 [video_generator.py:1147] Saved video to /cache/runs/chef-ours/1344x768-final_1.mp4
+INFO 12-07 04:28:02.666 [video_generator.py:1149] VideoSaveStage completed in 0.428 s
+INFO 12-07 04:28:02.666 [video_generator.py:1152] AudioMuxStage completed in 0.000 s
+INFO 12-07 04:28:02.666 [video_generator.py:1157] End-to-end latency: 22.68 seconds
+{"shape": "1344x768", "rep": 2, "client_s": 22.68494486808777, "peak_mib": 85430, "generation_s": 22.226476249, "reported_peak_mb": 81291.80517578125, "video_path": "/cache/runs/chef-ours/1344x768-final_1.mp4", "stages": {"input_preparation_stage": 0.00013583000000494394, "conditioning_stage": 0.0790333099999998, "latent_preparation_stage": 0.010705674999996972, "denoising_stage": 21.988709546999985, "video_decoding_stage": 0.07012721500001362, "audio_decoding_stage": 0.048133465999995906, "PostDecodeFrameProcessStage": 0.027194336999997404, "VideoSaveStage": 0.4277140180000174, "AudioMuxStage": 0.0}, "streams": [{"codec_name": "h264", "width": 1344, "height": 768, "nb_frames": "124"}, {"codec_name": "aac", "sample_rate": "32000", "channels": 2, "nb_frames": "163"}], "arm": "final", "decode_clip_calls": 7, "decode_clip_ms_total": 45.49788761138916, "check_s": 0.0, "checks": [], "dit_launches": 1, "dit_blocks_ms": [21986.83203125], "dit_build_s": 0.0, "dit_checks": [], "vae_checks": [], "dit_ms_total": 21986.83203125, "client_s_without_checks": 22.68494486808777, "psnr_vs_fastvideo": "14.942453"}
+INFO 12-07 04:28:03.175 [uniproc_executor.py:248] Shutting down UniprocExecutor...
+INFO 12-07 04:28:03.175 [gpu_worker.py:196] Worker 0 shutting down...
+INFO 12-07 04:28:03.742 [gpu_worker.py:205] Worker 0 shutdown complete
+INFO 12-07 04:28:03.743 [uniproc_executor.py:257] UniprocExecutor shutdown complete

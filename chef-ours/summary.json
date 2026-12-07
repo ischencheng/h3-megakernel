@@ -1,0 +1,161 @@
+{
+ "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB, 620.70.06",
+ "model": "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer",
+ "revision": "9d0d0d3ae69365aded83fab5562f00f9f06c12aa",
+ "env": {
+  "FASTVIDEO_H3_VSA_FP4": "1",
+  "FASTVIDEO_MINIMAX_H3_FUSIONS": "all",
+  "FASTVIDEO_NVFP4_MM_BACKEND": "cutlass",
+  "FASTVIDEO_H3_VAE_TILE_BATCH": "28",
+  "FASTVIDEO_STAGE_LOGGING": "1"
+ },
+ "runs": [
+  {
+   "shape": "1344x768",
+   "rep": 0,
+   "client_s": 95.35283136367798,
+   "peak_mib": 70744,
+   "generation_s": 94.88569761399998,
+   "reported_peak_mb": 63447.3642578125,
+   "video_path": "/cache/runs/chef-ours/1344x768-warmup.mp4",
+   "stages": {
+    "input_preparation_stage": 4.81799999931809e-05,
+    "conditioning_stage": 8.946913816999995,
+    "latent_preparation_stage": 0.012057334000004971,
+    "denoising_stage": 29.289691993999995,
+    "video_decoding_stage": 55.657669657000014,
+    "audio_decoding_stage": 0.21889011999999752,
+    "PostDecodeFrameProcessStage": 0.027051736000004212,
+    "VideoSaveStage": 0.436415702000005,
+    "AudioMuxStage": 0.0
+   },
+   "streams": [
+    {
+     "codec_name": "h264",
+     "width": 1344,
+     "height": 768,
+     "nb_frames": "124"
+    },
+    {
+     "codec_name": "aac",
+     "sample_rate": "32000",
+     "channels": 2,
+     "nb_frames": "163"
+    }
+   ],
+   "arm": "fastvideo",
+   "decode_clip_calls": 7,
+   "decode_clip_ms_total": 19418.940002441406,
+   "check_s": 0.0,
+   "checks": [],
+   "dit_launches": 0,
+   "dit_blocks_ms": [],
+   "dit_build_s": 0.0,
+   "dit_checks": [],
+   "vae_checks": [],
+   "dit_ms_total": 0,
+   "client_s_without_checks": 95.35283136367798
+  },
+  {
+   "shape": "1344x768",
+   "rep": 1,
+   "client_s": 42.61832618713379,
+   "peak_mib": 93638,
+   "generation_s": 42.16782825600001,
+   "reported_peak_mb": 81291.80517578125,
+   "video_path": "/cache/runs/chef-ours/1344x768-final.mp4",
+   "stages": {
+    "input_preparation_stage": 5.326000001559805e-05,
+    "conditioning_stage": 0.08448601700001745,
+    "latent_preparation_stage": 0.01340753399998107,
+    "denoising_stage": 41.908003697,
+    "video_decoding_stage": 0.08302305899999851,
+    "audio_decoding_stage": 0.04978217499999005,
+    "PostDecodeFrameProcessStage": 0.026828307000016594,
+    "VideoSaveStage": 0.42041876199999706,
+    "AudioMuxStage": 0.0
+   },
+   "streams": [
+    {
+     "codec_name": "h264",
+     "width": 1344,
+     "height": 768,
+     "nb_frames": "124"
+    },
+    {
+     "codec_name": "aac",
+     "sample_rate": "32000",
+     "channels": 2,
+     "nb_frames": "163"
+    }
+   ],
+   "arm": "final",
+   "decode_clip_calls": 7,
+   "decode_clip_ms_total": 58.31228828430176,
+   "check_s": 0.0,
+   "checks": [],
+   "dit_launches": 1,
+   "dit_blocks_ms": [
+    21856.248046875
+   ],
+   "dit_build_s": 0.0,
+   "dit_checks": [],
+   "vae_checks": [],
+   "dit_ms_total": 21856.248046875,
+   "client_s_without_checks": 42.61832618713379,
+   "psnr_vs_fastvideo": "14.942453"
+  },
+  {
+   "shape": "1344x768",
+   "rep": 2,
+   "client_s": 22.68494486808777,
+   "peak_mib": 85430,
+   "generation_s": 22.226476249,
+   "reported_peak_mb": 81291.80517578125,
+   "video_path": "/cache/runs/chef-ours/1344x768-final_1.mp4",
+   "stages": {
+    "input_preparation_stage": 0.00013583000000494394,
+    "conditioning_stage": 0.0790333099999998,
+    "latent_preparation_stage": 0.010705674999996972,
+    "denoising_stage": 21.988709546999985,
+    "video_decoding_stage": 0.07012721500001362,
+    "audio_decoding_stage": 0.048133465999995906,
+    "PostDecodeFrameProcessStage": 0.027194336999997404,
+    "VideoSaveStage": 0.4277140180000174,
+    "AudioMuxStage": 0.0
+   },
+   "streams": [
+    {
+     "codec_name": "h264",
+     "width": 1344,
+     "height": 768,
+     "nb_frames": "124"
+    },
+    {
+     "codec_name": "aac",
+     "sample_rate": "32000",
+     "channels": 2,
+     "nb_frames": "163"
+    }
+   ],
+   "arm": "final",
+   "decode_clip_calls": 7,
+   "decode_clip_ms_total": 45.49788761138916,
+   "check_s": 0.0,
+   "checks": [],
+   "dit_launches": 1,
+   "dit_blocks_ms": [
+    21986.83203125
+   ],
+   "dit_build_s": 0.0,
+   "dit_checks": [],
+   "vae_checks": [],
+   "dit_ms_total": 21986.83203125,
+   "client_s_without_checks": 22.68494486808777,
+   "psnr_vs_fastvideo": "14.942453"
+  }
+ ],
+ "startup_s": 28.47072720527649,
+ "loaded_peak_mib": 55604,
+ "resident_mib": 57204
+}
