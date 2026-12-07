@@ -83,16 +83,68 @@ Role:
 
 ### Part 2. Scheduling onto the SMs
 
+With the operations written, we still have to tell each SM what to run and when. All of this happens in Python on the host, before the single launch.
+
+![](img/scheduling.png)
+How one block becomes work for the SMs: ops are cut into instructions, instructions wait on counters, and each SM runs its own queue.
+
+First, each operation is cut into many small instructions, each covering one tile of its output: a 128x256 tile of a DiT GEMM, one head group and query block of attention, or 128 rows of a norm. A whole 832x480 request, 8 denoising steps of 50 DiT blocks plus the video decoder, comes out to about 24.7 million instructions, 131,603 per SM.
+
+Second, instructions wait on each other through counters in global memory. When an instruction finishes, it adds one to its counter, and an instruction that needs that output waits until the counter is full. We keep the counters fine-grained so work starts as soon as its own inputs are ready: attention for one head group starts once that group's q, k and v are done, and the next block's norm on 128 rows starts once those rows' FC2 is done, without waiting for the whole block.
+
+Third, each SM gets its own queue and runs it in order. For the DiT, we build the queues by simulating the 188 SMs with a measured cost for each kind of instruction: whenever a simulated SM is free, it takes the ready instruction with the longest path to the end of the launch. The video decoder simply deals its instructions out round robin, which keeps the W2 tiles that read the same rows running side by side, so they share those rows in L2. To keep building fast, we only build the first two blocks and copy the second block's queues for every later block.
+
+![](img/dit_bubbles.png)
+Four 832x480 DiT blocks in one launch, where white means an SM is waiting. Queues built wave by wave (top) leave the SMs idle 3.4% of the time, and the simulated queues (bottom) 2.1%.
+
+![](img/dec_bubbles.png)
+All 26 decoder blocks of one 832x480 decoder call (12 tiles) in one launch. Round robin leaves the SMs idle 3.4% of the time, and copying block 1's queues for the later blocks (bottom) costs only 1.2 ms more.
+
 
 # Final Performance Analysis
 
+![](img/final_chart/request_832x480.png)
+A whole 832x480 request with all 8 denoising steps and the video decoder in one megakernel launch: 8.15 s against FastVideo's 11.35 s, 1.39x faster. Both come from the same run, each after a warmup request. The first request with our megakernel also builds the instructions, which takes 13 s.
+
+![](img/final_chart/cumulative_block_final.png)
+The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
+
+![](img/final_chart/dec_cumulative_block_final.png)
+The final decoder block takes 16.0 ms against 24.2 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own, while decoder attention is still 0.7 ms slower.
+
+Fusing ops together saves the most in both blocks. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still slower than FastVideo's, so fusion carries all of the gain. The waterfall charts at the top break this down.
+
 # Iterations and Improvements
 
-### Compiler
-scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
+### Diffusion transformer block
 
-### Runtime
-warp roles and stuff
+![](img/cumulative_per_stage.png)
+Before our new GEMM, the DiT block took 89.7 ms, slower than FastVideo's 64.7 ms, and lost the most time in the GEMMs.
+
+![](img/cumulative_per_stage_ldmatrix.png)
+With the new GEMM the block dropped to 57.4 ms, now behind FastVideo only in FC1, FC2 and the out projection.
+
+Getting from there to the final 41.4 ms took these changes:
+* **GEMMs**: a 128x256 tile that loads its fragments with `ldmatrix`, with the norm, RoPE, residual, SwiGLU and NVFP4 quantize done in the epilogue. We also found ptxas was ignoring our register split, so the consumer warps now really get 224 registers.
+* **No padding rows**: the linears only run on rows that hold tokens, 19.5% fewer rows at 832x480.
+* **Sparse attention**: the two halves of a query block run as separate streams, and each stream skips the keys that none of its rows select.
+* **Fewer ops**: the attention quantize also does the pooling for sparse attention, so the pool op is gone.
+* **Fewer bubbles and launches**: the finer waits and simulated queues from Part 2, then all 50 blocks of a step in one launch, and finally the whole request in one launch.
+
+### Video decoder
+
+![](img/dec_ops_before_after.png)
+Each decoder op of one 1344x768 call, timed alone, before and after our last round of decoder changes. Together they went from 19.8 ms to 16.7 ms.
+
+* **INT8 GEMMs**: a 256x128 tile instead of 128x128, so each tile does more math per byte it loads.
+* **Prefetching**: the loader pulls the residual rows and RoPE tables that the epilogue needs into L2 ahead of time, which took the out projection from 1.45 ms to 0.89 ms.
+* **Division**: SiLU and the int8 quantize divide with a fast reciprocal instead of `__fdiv_rn`, with the same results as `__fdiv_rn`.
+* **Attention**: the softmax is updated once per 64 keys instead of every 16, and overlaps with the next page's matrix multiply.
+
+### What did not help
+* Batching writes through a storer warp (see Part 1).
+* Loading the RoPE tables into registers early, which spilled.
+* Simulated queues for the decoder: with all 84 tiles, W2 got 40% slower, likely because its tiles no longer shared their input rows in L2.
 
 # Our Work
 
@@ -145,24 +197,6 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
     - `vsa_select`
     - `attn_quant`
     - 
-
-# Results
-
-### Before the new GEMM
-![](img/cumulative_per_stage.png)
-Before our new GEMM, the DiT block took 89.7 ms, slower than FastVideo's 64.7 ms, and lost the most time in the GEMMs.
-
-### After the new GEMM
-![](img/cumulative_per_stage_ldmatrix.png)
-With the new GEMM the block dropped to 57.4 ms, now behind FastVideo only in FC1, FC2 and the out projection.
-
-### Final
-![](img/final_chart/cumulative_block_final.png)
-The final DiT block takes 41.4 ms, and every stage except the out projection beats FastVideo's.
-
-![](img/final_chart/dec_cumulative_block_final.png)
-The final decoder block takes 16.0 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own.
-
 
 # Glossary
 
