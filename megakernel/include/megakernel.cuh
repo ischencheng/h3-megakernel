@@ -1,3 +1,5 @@
+// From Hazy Research's Megakernels (include/megakernel.cuh, MIT, see LICENSE); we added tma.cuh and made the register
+// split optional (SETMAXNREG).
 #pragma once
 
 #include "kittens.cuh"

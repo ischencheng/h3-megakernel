@@ -36,7 +36,7 @@ struct VsaSelectOp : megakernel::NoOp<config> {
         return (ins[3] & SCORES) ? 2 * num_chunks(tiles) : num_chunks(tiles);
     }
 
-    // softmax over every key tile, the same ops as AttnGateOp used to run on vsa_scores
+    // softmax over every key tile
     using probs_t = kittens::rv<float, KEYS * MAX_CHUNKS, kittens::naive_l>; // x[c][0] is key tile 32 c + lane
     __device__ static inline void softmax(probs_t &x) {
         kittens::warp::sub(x, x, kittens::warp::max(x));

@@ -1,3 +1,5 @@
+// From Hazy Research's Megakernels (include/controller/controller.cuh, MIT, see LICENSE); we call
+// store_timings_and_reset from the whole warp.
 #pragma once
 
 #include "kittens.cuh"

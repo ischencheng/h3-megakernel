@@ -1,3 +1,4 @@
+// From Hazy Research's Megakernels (include/controller/page_allocator.cuh, MIT, see LICENSE); unchanged.
 #pragma once
 
 #include "kittens.cuh"

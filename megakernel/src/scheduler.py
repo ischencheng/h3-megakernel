@@ -1,7 +1,9 @@
 """SM scheduling for the H3 megakernel.
 
-Ported from Hazy Research's Megakernels (megakernels/scheduler.py, MIT).
-Only the imports and the model type hints changed.
+DAG_Node through tensorize_instructions are from Hazy Research's Megakernels (megakernels/scheduler.py, MIT, see
+include/LICENSE); we changed assign_to_sms, serialize_and_pad and tensorize_instructions for our 16-int instructions
+and counter slots. SimState, simulate_assign, assign_slots, wait_names, signal_names, set_queues and set_instructions
+are ours.
 """
 
 import os
@@ -139,9 +141,6 @@ def assign_dag_to_sms(schedule: Schedule) -> list[list[Instruction]]:
 
         sm_time, sm_idx = heapq.heappop(sm_heap)
 
-        # print(f"assigning instruction {node.instruction} to sm {sm_idx}")
-
-        # start_time = max(ready_time, sm_time)
         start_time = sm_time
 
         end_time = start_time + node.instruction.cost(globs)

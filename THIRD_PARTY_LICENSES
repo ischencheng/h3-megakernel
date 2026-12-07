@@ -14,6 +14,15 @@ follow SageAttention3. The file has been modified for this project.
   FastVideo (fastvideo-kernel)
   Licensed under the Apache License, Version 2.0 (text below)
 
+megakernel/include/, and parts of megakernel/src/scheduler.py and
+megakernel/src/instructions.py, come from Hazy Research's Megakernels
+(https://github.com/HazyResearch/Megakernels). Each of these files says in its
+header which parts are Hazy's and what we changed.
+
+  Megakernels
+  Copyright (c) 2025 HazyResearch
+  Licensed under the MIT License (text in megakernel/include/LICENSE)
+
 --------------------------------------------------------------------------------
 
                                  Apache License

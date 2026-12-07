@@ -1,7 +1,7 @@
 # per-SM timelines of one DiT block: FastVideo (nsys kernel times, with each SM's busy spans from NVBit's
 # baseline/nvbit_cta, else estimated from ncu's per-kernel SM activity) and the megakernel (its own per-instruction
 # clock64 timings), drawn to img/bubbles_*.png
-#   python bubbles_plot.py [results dir with bubbles-nsys-1222/, bubbles-ncu-1222/ and optionally bubbles-nvbit/] [out dir]
+#   python bubbles_plot.py <results dir with bubbles-nsys-1222/, bubbles-ncu-1222/ and optionally bubbles-nvbit/> [out dir]
 import csv
 import sys
 from pathlib import Path
@@ -15,13 +15,13 @@ from matplotlib.colors import to_rgb
 from matplotlib.patches import Patch
 
 ROOT = Path(__file__).resolve().parents[3]
-RES = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "megakernel" / "results" / "bubbles"
+RES = Path(sys.argv[1])
 OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else None  # where the charts go; else img/ (RES with ours only)
 SMS, US = 188, 2  # SM rows, raster step in microseconds
 MK_GHZ = 2.506  # megakernel SM clock: 135.47M cycles took 54.06 ms in dit_block_chain's timeline
 
 STAGES = ["NORM_MOD_QUANT", "GEMM_QKV", "VSA_SELECT", "ATTN_SPARSE", "ATTN_GATE", "GEMM_OUT", "GEMM_FC1", "GEMM_FC2",
-          "ATTN_QUANT"]  # opcode names; ATTN_QUANT is its own stage only on perf/realtime-480p
+          "ATTN_QUANT"]  # opcode names
 COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948", "#9a5b2c"]
 OTHER, IDLE, INK, MUTED = "#a3a3a0", "#ffffff", "#1f1f1e", "#6b6b68"
 PALETTE = np.array([to_rgb(c) for c in COLORS + [OTHER, IDLE]])

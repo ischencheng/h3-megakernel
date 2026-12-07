@@ -1,6 +1,7 @@
 """Python-side instructions for the H3 megakernel.
 
-Ported from Hazy Research's Megakernels (megakernels/instructions.py, MIT).
+BaseGlobals, Instruction and NoOp start from Hazy Research's Megakernels (megakernels/instructions.py, MIT, see
+include/LICENSE); the op instructions are ours.
 Each Instruction subclass mirrors one C++ op: opcode() must match the op's
 `opcode` constant, and the dataclass fields, in order, become instruction
 words 1, 2, ... that the op reads with s.instruction()[1], [2], ...

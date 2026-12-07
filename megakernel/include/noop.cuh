@@ -1,3 +1,4 @@
+// From Hazy Research's Megakernels (include/noop.cuh, MIT, see LICENSE); unchanged.
 
 #pragma once
 
