@@ -34,7 +34,7 @@ image = (
     # flashinfer needs nvidia-ml-py, and pynvml shadows it
     .run_commands("uv pip uninstall pynvml || true", "uv pip install --reinstall nvidia-ml-py")
     .apt_install("cuda-nsight-systems-13-0", "cuda-nsight-compute-13-0")
-    .run_commands("uv pip install ninja")  # flashinfer's jit builds the one-launch mlp (stages/dit/fi_mlp.py)
+    .run_commands("uv pip install ninja")  # ninja for the JIT builds
     # nvbit and nvbit_cta/cta_time.so (--nvbit): the SM and start / end of every CTA in the profiled range
     .run_commands("uv pip install 'cmake>=3.29'",
                   "curl -sSL https://github.com/NVlabs/NVBit/releases/download/v1.8.2/nvbit-Linux-x86_64-1.8.2.tar.bz2"

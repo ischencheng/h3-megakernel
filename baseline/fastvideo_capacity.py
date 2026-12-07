@@ -72,15 +72,13 @@ def main():
                         help="only this rep runs inside cudaProfilerStart/Stop, for nsys or ncu; "
                              "with --arms, every arm after the warmup does")
     parser.add_argument("--arms", nargs="+", default=None,
-                        help="after one warmup, one request per arm of the --swap script: fastvideo, flashinfer_mlp, "
-                             "mlp_one_launch (mlp_swap.py), fastvideo, fused, megakernel (vae_swap.py) "
-                             "or fastvideo, megakernel (dit_swap.py)")
-    parser.add_argument("--swap", choices=("mlp", "vae", "dit", "full", "one", "final"), default="mlp",
-                        help="mlp: the DiT MLP half (mlp_swap.py), vae: the video decoder blocks (vae_swap.py), "
+                        help="after one warmup, one request per arm of the --swap script: fastvideo, fused, "
+                             "megakernel (vae_swap.py) or fastvideo, megakernel (dit_swap.py)")
+    parser.add_argument("--swap", choices=("vae", "dit", "full", "one", "final"), default="final",
+                        help="vae: the video decoder blocks (vae_swap.py), "
                              "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py), full: both "
                              "(full_swap.py), one: full_swap's arms and one_launch, the last step's DiT blocks and the "
                              "video decoder in one launch (one_launch.py), final: all 8 launches and video decoder")
-    parser.add_argument("--check-calls", type=int, default=3, help="MLP calls checked against fp32 per arm")
     parser.add_argument("--empty-cache", action="store_true",
                         help="release PyTorch's cached memory before each request, so each peak is that request's own")
     parser.add_argument("--no-checks", action="store_true", help="skip vae_swap.py's checks against fp32")
@@ -169,10 +167,6 @@ def main():
         import dit_swap
 
         swap = dit_swap.DitSwap()
-    elif args.arms:
-        import mlp_swap
-
-        swap = mlp_swap.MlpSwap(args.check_calls)
     for shape in args.shapes:
         w, h = map(int, shape.split("x"))
         if args.arms:

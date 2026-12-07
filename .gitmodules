@@ -1,8 +1,3 @@
-[submodule "third_party/HuggingArch"]
-	path = third_party/HuggingArch
-	url = https://github.com/ischencheng/HuggingArch.git
-	branch = feat/minimax-h3-diffusion-pipeline
-	ignore = dirty
 [submodule "FastVideo"]
 	path = FastVideo
 	url = https://github.com/nshejwalkar/FastVideo.git
