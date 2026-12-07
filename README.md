@@ -92,12 +92,6 @@ First, each operation is cut into many small instructions, each covering one til
 
 Second, instructions wait on each other through counters in global memory. When an instruction finishes, it adds one to its counter, and an instruction that needs that output waits until the counter is full. We keep the counters fine-grained so work starts as soon as its own inputs are ready: attention for one head group starts once that group's q, k and v are done, and the next block's norm on 128 rows starts once those rows' FC2 is done, without waiting for the whole block.
 
-Third, each SM gets its own queue and runs it in order. To keep building fast, we only build the first two blocks and copy the second block's queues for every later block.
-
-![](img/dec_bubbles.png)
-All 26 decoder blocks of one 832x480 decoder call (12 tiles) in one launch, where white means an SM is waiting. With round-robin queues the SMs are idle 3.4% of the time, and copying block 1's queues for the later blocks (bottom) costs only 1.2 ms more.
-
-
 # Final Performance Analysis
 
 ![](img/final_chart/request_832x480.png)
