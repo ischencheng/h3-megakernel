@@ -1,5 +1,6 @@
 # swaps the video decoder's blocks for stages/video_decoder; fastvideo compiles the decoder forward,
 # so the fused and megakernel arms run a copy of it, eagerly, for each _decode_clip call
+import math
 import os
 import time
 from itertools import groupby
@@ -19,6 +20,14 @@ def error_stats(y, ref):
     diff = y.float() - ref
     rms = ref.pow(2).mean().sqrt().item()
     return {"rel_l2": diff.norm().item() / ref.norm().item(), "max_over_rms": diff.abs().max().item() / rms}
+
+
+# every stat within factor times the serving path's own error
+def passes(stats, bar, factor=2.0):
+    for key, value in stats.items():
+        if not math.isfinite(value) or value > factor * bar[key]:
+            return False
+    return True
 
 
 # MiniMaxH3VideoViTDecoder3d.forward with the fused blocks, or with all blocks in one megakernel launch
@@ -212,7 +221,7 @@ class VaeSwap:
                "branch_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
                "out_vs_fp32": error_stats(ours.float(), ref),
                "fastvideo_out_vs_fp32": error_stats(fastvideo, ref)}
-        row["passes"] = check.passes(row["branch_vs_fp32"], row["fastvideo_branch_vs_fp32"])
+        row["passes"] = passes(row["branch_vs_fp32"], row["fastvideo_branch_vs_fp32"])
         self.checks.append(row)
         print("vae check", row, flush=True)
         del fastvideo, ref
@@ -233,7 +242,7 @@ class VaeSwap:
                "megakernel_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
                "fused_vs_fastvideo": error_stats(fused - x, fastvideo - x),
                "megakernel_vs_fused": error_stats(ours.float() - x, fused - x)}
-        row["passes"] = check.passes(row["megakernel_vs_fastvideo"], row["fused_vs_fastvideo"])
+        row["passes"] = passes(row["megakernel_vs_fastvideo"], row["fused_vs_fastvideo"])
         self.checks.append(row)
         print("vae check", row, flush=True)
         del fused, fastvideo
