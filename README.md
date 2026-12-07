@@ -15,7 +15,8 @@ See more detailed explanation and motivations below the following graphs
 
 See a video generated from our megakernel side-by-side with one generated from FastVideo 
 
-Prompt: *A night train sliding past on an elevated track, sparts from the rails, neon city behind, static shot. The subject moves; the Camera does not.*
+Prompt: *A night train sliding past on an elevated track, sparks from the rails, neon city behind, static shot. The subject moves; the camera does not.*
+
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
 Note that our kernels round intermediate results differently from FastVideo's, and the 8 denoising steps amplify those tiny differences.
@@ -99,21 +100,18 @@ In the below chart, you can see profiling on the timing of these individual kern
 
 ![](img/final_chart/bubbles_final_768.png)
 
-In the below chart, we also broke out where this speedup truly comes from. In some cases, we used more efficient implementations of our operations than FastVideo. A notable example was that FastVideo was not optimizated for 188 SMs and had hardcoded 170 in sparse attention, which cost them some performance. These type of speedups are labeled under faster kernels and are not direct speedups from our megakernel thesis. However, fused kernels represents a significant performance improvement. Running multiple kernels together as one operation is a core benefit of using our megakernel framework, as we were encouraged to think about reducing the number of times we need to load data into the shared pages from globals using our framework. Lastly, the coolest improvement, which was the megakernel scheduler allowing us to have more overlaps between separate unfused operations, was a relatively smaller portion of the speed up. This is largely due to SM throughput already being quite high on FastVideo, which reduces the total potential for these kind of speedups. Nonetheless, one block saw 0.2ms speedup from avoiding kernel launches, 1.2ms speedup from overlap between ops, and also an additional 1.5ms speedup in other, which includes removing the need for a specific block organization kernel, as that is handled by how the blocks are scheduled on the SMs.
+In the below chart, we also broke out where this speedup truly comes from. In some cases, we used more efficient implementations of our operations than FastVideo. A notable example was that FastVideo was not optimizated for 188 SMs and had hardcoded 170 in sparse attention, which cost them some performance. These type of speedups are labeled under faster kernels and are not direct speedups from our megakernel thesis. However, fused kernels represents a significant performance improvement. Running multiple kernels together as one operation is a core benefit of using our megakernel framework, as we were encouraged to think about reducing the number of times we need to load data into the shared pages from globals using our framework. Lastly, the coolest improvement, which was the megakernel scheduler allowing us to have more overlaps between separate unfused operations, was a relatively smaller portion of the speed up. This is largely due to SM throughput already being quite high on FastVideo, which reduces the total potential for these kind of speedups. Nonetheless, one block saw 0.2ms speedup from avoiding kernel launches, 1.2ms speedup from overlap between ops, and also an additional 1.5ms speedup in other, which includes removing the need for a specific block organization kernel, as that is handled by how the blocks are scheduled on the SMs. This 2.9ms is 4.5% of the initial FastVideo time, which is not insignificant.
 
 ![](img/final_chart/attr_chart_singleblock.png)
 
 Similar performance improvements were also found in a decoder step, which is also a transformer architecture. It just uses slightly different operations than the diffusion transformer denoising steps, but the core thesis and areas of speedup are similar as shown below.
 
 ![](img/final_chart/dec_bubbles_final_768.png)
+![](img/final_chart/dec_attr_chart_singleblock.png)
 
 The project on aggregate consists of many pieces of the above two components together. In total, 400 DiT blocks and 23 video decoder blocks, all with the gains as shown above.
 
 ![](img/final_chart/stacked_total.png)
-
-
-![](img/final_chart/cumulative_block_final.png)
-The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
 
 
 # Iterations and Improvements
@@ -132,6 +130,9 @@ Getting from there to the final 41.4 ms took these changes:
 * **Sparse attention**: the two halves of a query block run as separate streams, and each stream skips the keys that none of its rows select.
 * **Fewer ops**: the attention quantize also does the pooling for sparse attention, so the pool op is gone.
 * **Fewer bubbles and launches**: the finer waits from Part 2, then all 50 blocks of a step in one launch, and finally the whole request in one launch.
+
+![](img/final_chart/cumulative_block_final.png)
+The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
 
 ### Video decoder
 
@@ -188,12 +189,10 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
     - `include/noop.cuh` defines the class structure for an operation. Think of what would typically be its own kernel launch as an operation instead, which SMs execute in turn as part of the megakernel.
     - See repo root `README` for explanation of each role within an operation. There are 12 roles / warps defined in an operation
 
-- `src/ops` contains a derived class for each operation which is required to serve the Minimax H3 model. They are scheduled in the order which they are required to execute a single block. 
-    - `add_one.cuh`: This was a test to learn how to write an operation in this format. It uses the kittens (add repo here) 
+- `src/ops` contains a derived class for each operation which is required to serve the Minimax H3 model. They are scheduled in the order which they are required to execute a single block. `add_one.cuh` is a test to show how the Hazy format works on a simple example (adding one to a bf16 tensor). It uses Thunderkittens. 
 
 | Header | Opcode(s) |
 |---|---|
-| `add_one.cuh` | `OPCODE_ADD_ONE` |
 | `norm_mod_quant.cuh` | `OPCODE_NORM_MOD_QUANT` |
 | `gemm.cuh` | `OPCODE_GEMM`, `OPCODE_GEMM_QKV`, `OPCODE_GEMM_OUT`, `OPCODE_GEMM_FC1`, `OPCODE_GEMM_FC2` |
 | `vsa_pool.cuh` | `OPCODE_VSA_POOL` |
