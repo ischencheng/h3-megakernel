@@ -14,7 +14,7 @@ One video decoder block at 1344x768, one row per SM. Most of our idle time is at
 ### Correctness Comparison
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
-FastVideo and our megakernel on the same prompt and seed. The two videos look alike but are not the same pixel for pixel: on our 832x480 test request, the PSNR between them is 18.0 dB. FastVideo moves just as far from its own video when only its rounding changes. Adding one bf16 ulp to every DiT block's input gives 18.1 dB against its original video, and adding it to a single block's input gives 15.8 dB. Our kernels round differently from FastVideo's in every block, and the 8 denoising steps carry those small differences all the way to the pixels.
+FastVideo and our megakernel on the same prompt and seed. The two videos look alike but are not the same pixel for pixel: on our 832x480 test request, the PSNR between them is 18.0 dB. In a one-off check, FastVideo lands in the same range of its own video when only its rounding changes: one bf16 ulp added to every DiT block's input gives 18.1 dB against its original video, and one ulp added only to the first block's input at the first step gives 15.8 dB. Our kernels round differently from FastVideo's in every block, and the 8 denoising steps carry those small differences all the way to the pixels.
 
 
 # Motivation
