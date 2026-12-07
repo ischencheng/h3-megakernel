@@ -1,7 +1,9 @@
 University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Project - Megakernel for Minimax H3
 
 * Chen Cheng, Ryan Morris, Neel Shejwalkar
-* Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
+* Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB (on Modal)
+
+For information on how to run the project, please see [QUICKSTART.md](QUICKSTART.md).
 
 ### Performance Results
 ![](img/final_chart/bubbles_final_768.png)
