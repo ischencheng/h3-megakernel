@@ -4,22 +4,17 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
 ### Performance Results
-![](img/final_chart/attr_chart_singleblock.png)
-One diffusion transformer (DiT) block at 1344x768 goes from 64.7 ms in FastVideo to 41.4 ms in our megakernel, and fusing ops together saves the most.
-
 ![](img/final_chart/bubbles_final_768.png)
-The same DiT block, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
-
-![](img/final_chart/dec_attr_chart_singleblock.png)
-One video decoder block at 1344x768 goes from 24.2 ms to 16.0 ms. Fusion saves 9.8 ms, though our GEMMs and attention are still 2.3 ms slower than FastVideo's.
+One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
 
 ![](img/final_chart/dec_bubbles_final_768.png)
-The same decoder block, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
+One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
 ### Correctness Comparison
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
+FastVideo and our megakernel on the same prompt and seed. The two videos look alike but are not the same pixel for pixel: on our 832x480 test request, the PSNR between them is 18.0 dB. FastVideo moves just as far from its own video when only its rounding changes. Adding one bf16 ulp to every DiT block's input gives 18.1 dB against its original video, and adding it to a single block's input gives 15.8 dB. Our kernels round differently from FastVideo's in every block, and the 8 denoising steps carry those small differences all the way to the pixels.
 
 
 # Motivation
@@ -100,10 +95,16 @@ A whole 832x480 request with all 8 denoising steps and the video decoder in one 
 ![](img/final_chart/cumulative_block_final.png)
 The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
 
+![](img/final_chart/attr_chart_singleblock.png)
+Where the 23.3 ms saved on one DiT block at 1344x768 come from.
+
 ![](img/final_chart/dec_cumulative_block_final.png)
 The final decoder block takes 16.0 ms against 24.2 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own, while decoder attention is still 0.7 ms slower.
 
-Fusing ops together saves the most in both blocks. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still slower than FastVideo's, so fusion carries all of the gain. The waterfall charts at the top break this down.
+![](img/final_chart/dec_attr_chart_singleblock.png)
+Where the 8.2 ms saved on one decoder block at 1344x768 come from.
+
+Fusing ops together saves the most in both blocks: 13.2 ms in the DiT and 9.8 ms in the decoder. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still 2.2 ms slower than FastVideo's, so fusion carries all of the gain.
 
 # Iterations and Improvements
 
