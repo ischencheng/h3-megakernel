@@ -8,7 +8,7 @@ At 832x480 a DiT block has 14,844 tokens. Sparse attention works on 64-token til
 
 ### Verdict
 
-Real time at 832x480 is out of reach on one RTX PRO 6000 with 8 forwards. Our DiT block takes 15.4 ms against 32.8 ms on main, 2.1x faster. At 400 blocks that is 6.2 s for the DiT, and the request comes to about 7.7 s, against 10.0 to 10.8 s for FastVideo's own pipeline. Over our other runs the block took 15.1 to 16.3 ms, which gives 7.5 to 8.0 s. Measured in FastVideo's own request (the last section), our DiT and decoder take an 832x480 request from 11.1 s to 9.1 s: the 400 blocks take 6.4 s there, 16.0 ms each, and our decoder 2.2 s against the 1.12 s of kernels.cu that the estimate uses. Real time needs another 1.5x to 1.8x.
+Real time at 832x480 is out of reach on one RTX PRO 6000 with 8 forwards. Our DiT block takes 15.4 ms against 32.8 ms on main, 2.1x faster. At 400 blocks that is 6.2 s for the DiT, and the request comes to about 7.7 s, against 10.0 to 10.8 s for FastVideo's own pipeline. Over our other runs the block took 15.1 to 16.3 ms, which gives 7.5 to 8.0 s. Measured in FastVideo's own request (the last section), our DiT and decoder take an 832x480 request from 11.1 s to 8.1 s: the 400 blocks take 6.3 to 6.4 s there, about 16 ms each, and our decoder 1.3 s, against 1.9 s for FastVideo's decoder and the 1.12 s of kernels.cu that the estimate uses. Real time needs another 1.5x to 1.6x.
 
 The GEMMs set the bound. The four NVFP4 GEMMs of one block do 12.58 TFLOP on the 14,844 tokens. The tensor pipe peaks at 1.86 PFLOPS (measured below), so they need at least 6.76 ms, and 400 blocks need 2.70 s of GEMMs alone. The other stages take 1.5 s (text encoder 0.08 s, video decoder 1.12 s, audio decoder 0.05 s, writing the mp4 0.24 s). That leaves 3.5 s for 400 blocks, 8.75 ms each. Even with every GEMM at peak, attention and the small ops would have to fit in 2.0 ms; our attention alone takes 3.0 ms and the small ops 1.5 ms. At the 83% of peak that cutlass reaches, the GEMMs alone take 8.1 ms.
 
@@ -72,28 +72,58 @@ FastVideo's own pipeline runs the 400 blocks of an 832x480 request in 8.75 s, 21
 
 ### Video decoder per call
 
-This table shows the 2 blocks of one 832x480 decoder call (12 tiles of 1,797 tokens), from the A/B run.
+This table shows the 2 blocks of one 1344x768 decoder call (28 tiles of 1,797 tokens). Before is the decoder at `ccb578a`, now is this branch. Both ran one after the other in one container, twice, with kernels.cu and PyTorch's attention in the same process.
 
-| | Main | Ours |
-|---|---:|---:|
-| One megakernel launch | 17.90 ms | 16.22 ms |
-| The same instructions, one launch per step | 18.27 ms | 16.43 ms |
-| kernels.cu and PyTorch attention | 11.74 ms | 11.94 ms |
+| | Before, run 1 | Before, run 2 | Now, run 1 | Now, run 2 |
+|---|---:|---:|---:|---:|
+| One megakernel launch | 37.28 ms | 37.08 ms | 32.38 ms | 32.35 ms |
+| The same instructions, one launch per step | 38.48 ms | 38.44 ms | 33.41 ms | 33.67 ms |
+| kernels.cu and PyTorch attention | 27.47 ms | 27.44 ms | 27.52 ms | 27.54 ms |
 
-From the table, our decoder blocks got 10% faster and are still 1.36x slower than kernels.cu and PyTorch's attention. This table shows each op of one 1344x768 decoder call (28 tiles), from one run of this branch.
+From the table, one launch got 13% faster, from 1.35x to 1.18x the time of kernels.cu and PyTorch's attention. The output is as close to theirs as before: relative L2 error 4.67e-4 in both. This table shows each op of one 1344x768 decoder call alone. Each op test also times kernels.cu (PyTorch's attention for attention) in the same run; the column on the right is from the runs of now, and in the runs before kernels.cu was within 2% of it.
 
-| Op | Ours | kernels.cu / PyTorch |
-|---|---:|---:|
-| Row quantize, x and norm1 | 0.61 ms | 0.36 ms |
-| Row quantize, attention output | 0.41 ms | 0.21 ms |
-| Row quantize, SwiGLU output | 1.44 ms | 1.03 ms |
-| GEMM qkv | 2.33 ms | 1.85 ms |
-| GEMM out | 1.36 ms | 0.75 ms |
-| GEMM w1 | 6.51 ms | 4.85 ms |
-| GEMM w2 | 3.08 ms | 2.25 ms |
-| Attention | 3.35 ms | 2.43 ms |
+| Op | Before | Now | kernels.cu / PyTorch |
+|---|---:|---:|---:|
+| Row quantize, x and norm1 | 0.55 ms | 0.49 ms | 0.36 ms |
+| Row quantize, attention output | 0.40 ms | 0.30 ms | 0.21 ms |
+| Row quantize, x and norm2 | 0.54 ms | 0.49 ms | 0.36 ms |
+| Row quantize, SwiGLU output | 1.38 ms | 1.12 ms | 1.05 ms |
+| GEMM qkv | 2.37 ms | 2.24 ms | 1.84 ms |
+| GEMM out | 1.45 ms | 0.89 ms | 0.75 ms |
+| GEMM w1 | 6.45 ms | 5.72 ms | 4.75 ms |
+| GEMM w2 | 3.18 ms | 2.66 ms | 2.25 ms |
+| Attention | 3.47 ms | 2.76 ms | 2.41 ms |
 
-In an earlier run, main's three row quantizes took 1.00 ms, 0.88 ms and 3.34 ms, so they are 1.6x to 2.3x faster now. The INT8 GEMMs are still 1.3x to 1.8x slower than kernels.cu, so the request estimate keeps the decoder on kernels.cu.
+The ops together went from 19.8 ms to 16.7 ms, against 14.0 ms for kernels.cu and PyTorch. What changed:
+
+- The INT8 GEMMs (`ops/dec_gemm.cuh`) use a 256x128 tile instead of 128x128. It does 171 INT8 ops per byte it loads instead of 128, so it needs a quarter less L2 bandwidth.
+- Out and w2 add the residual into x, which is fp32 and comes from DRAM: 412 MB read and written per call. The loader now prefetches each tile's residual rows into L2 over the first half of its K steps, and QKV's RoPE tables before its first K step, so the epilogue finds them in L2. Out went from 1.45 ms to 0.89 ms. The epilogue also loads its weight scales, biases and gates into registers once per tile, where it read them again for every row.
+- The row quantize divides each value by its row's fp16 scale, and SwiGLU in the w1 epilogue divides by 1 + exp(-g). `__fdiv_rn` branches on every call to catch special cases. `ops/dec_div.cuh` takes the reciprocal with `rcp.approx` and one Newton step, then one more step on the quotient. For the quantize, that gives the int8 of `__fdiv_rn` for every fp16 value and every positive fp16 scale, which `tests/dec_div.py` checks on all 2.0 billion pairs. For SiLU it gives the bits of `__fdiv_rn` on all 2^32 floats except below -87, at -0 and at +inf, where the epilogue falls back to `__fdiv_rn`.
+- The faster quantize showed a race in the row quantize. Its two warpgroups take turns filling a ring of 5 pages. Since the ring is odd, a warpgroup two fills ahead could pass the full barrier on the parity of a fill still in flight and read the page before it landed. Now each warpgroup waits for the other's release of the slot before it waits for the fill.
+- Attention (`ops/dec_attn.cuh`) updates its softmax once per page of 64 keys instead of once per 16 keys, so it takes one max and one rescale per page. It also issues the next page's q k^t before this page's softmax, so the tensor cores have work while the softmax runs. Its relative L2 error against PyTorch stays 2.80e-4.
+
+The GEMMs are still 1.18x to 1.22x slower than kernels.cu. We think most of that is the epilogue. kernels.cu runs two 128x128 CTAs per SM, so one CTA's epilogue overlaps the other's K loop. Our 8 consumer warps all stop for the epilogue, and the tensor cores wait.
+
+### One decoder block against FastVideo's
+
+These charts compare one 1344x768 decoder block, 28 tiles of 1,797 tokens, with FastVideo's, the way the charts in `img/final_chart/` do for the DiT block. FastVideo's block is from an nsys trace of its own decode of one clip in its pipeline, which runs all 28 tiles in one forward from CUDA graphs: 36 kernels, 24.16 ms for the median of its 23 full blocks (24.11 to 24.21 ms). Ours is block 0 alone in one megakernel launch on that clip's input, with each instruction's start and end in SM cycles: 16.04 ms, the median of three launches.
+
+![dec_attr_chart_singleblock](../img/final_chart/dec_attr_chart_singleblock.png)
+
+Each bar is measured, and together they give our 16.04 ms.
+
+- Launch gaps, 0.01 ms: FastVideo's block minus its kernels' times. Its CUDA graphs run the kernels back to back.
+- Fusion, 9.79 ms: FastVideo's kernels other than the int8 GEMMs and attention take 12.29 ms. Before each int8 GEMM it rotates the input with an fp16 GEMM and quantizes it per row in two more kernels, and the norms, q/k norm, RoPE and SwiGLU are kernels of their own. Our four row quantizes take 2.50 ms and also do the norms and the rotation. The rest runs in the GEMM epilogues.
+- GEMMs and attention, 2.25 ms slower: FastVideo's int8 GEMMs and attention take 11.86 ms, ours 14.11 ms with each step in its own launch. Our GEMMs carry the fused epilogues, and our attention takes 3.06 ms against 2.30 ms for FastVideo's flash attention.
+- Overlap between ops, 0.58 ms: the block's 9 steps take 16.61 ms in launches of their own and 16.04 ms in one launch.
+
+![dec_bubbles_final_768](../img/final_chart/dec_bubbles_final_768.png)
+
+Each row of the timeline is an SM. Ours shows each instruction's own cycle counts. FastVideo's per-SM spans are estimated from ncu's minimum, mean and maximum of each kernel's active SM cycles, as `bubbles_plot.py` does without nvbit. By that estimate 1.2% of FastVideo's SM time is idle, against 5.3% of ours: our block leaves more bubbles, but fusion removes 9.8 ms of kernels. Three quarters of ours is at the end, where SMs that finished their last w2 tile wait for the slowest one. Most of the rest is at the start of w2, where its row blocks wait for the row quantize of the SwiGLU output.
+
+![dec_cumulative_block_final](../img/final_chart/dec_cumulative_block_final.png)
+
+The lines are each stage's finish time in the block, and the bars are what each stage saves. QKV saves the most, 3.6 ms: FastVideo runs q, k and v as three linears, each with its rotation and quantize, then q/k norm and RoPE, 5.75 ms in all, where ours is one GEMM with q/k norm and RoPE in its epilogue. w1 saves 2.3 ms: FastVideo runs SwiGLU as a kernel of its own, 2.75 ms, where ours is in the GEMM epilogue. Attention is 0.7 ms slower, and the out projection 0.1 ms.
 
 ### Hiding the bubbles
 
@@ -118,17 +148,19 @@ From the table, the bubbles went from 3.4% to 4.1% of SM time down to 2.0% to 2.
 
 ![dit_bubbles](../img/dit_bubbles.png)
 
-The decoder already waited per row block and kept two q, k, v buffers, so a block's QKV never overwrites what the block before's attention reads. Its queues now come from the same simulation. Blocks 0 and 1 are simulated and block 1's queues are copied for blocks 2 to 25 (`decoder.decoder_rows`), so building 26 blocks takes seconds instead of minutes. This table shows the 26 blocks of one 832x480 decoder call (12 tiles) in one launch, in three runs, with the share of SM time not working in brackets.
+The decoder already waited per row block and kept two q, k, v buffers, so a block's QKV never overwrites what the block before's attention reads. Its queues are round robin: the launch's instruction i goes to SM i mod 188. Blocks 0 and 1 are built and block 1's queues are copied for blocks 2 to 25 (`decoder.decoder_rows`), each copy starting on the SM after the block before's last instruction, which gives the queues of one round robin over all 26 blocks. Building the 26 blocks of 84 tiles takes seconds, which the one launch below needs. This table shows the 26 blocks of one 832x480 decoder call (12 tiles) in one launch, from one run, with the share of SM time not working in brackets.
 
-| Schedule | Run 1 | Run 2 | Run 3 |
-|---|---:|---:|---:|
-| Round robin | 203.76 ms (1.6%) | 207.05 ms (1.9%) | 214.42 ms (1.3%) |
-| Simulation | 202.83 ms (1.1%) | 206.97 ms (1.6%) | 214.73 ms (1.4%) |
-| Simulation, row quantize on 64 rows | | 207.96 ms (2.1%) | 214.97 ms (1.0%) |
-| Simulation, row quantize on 32 rows | | 208.93 ms (2.2%) | 215.98 ms (1.5%) |
-| Simulation, blocks 2 to 25 copied | | | 217.07 ms (2.1%) |
+| Schedule | Time |
+|---|---:|
+| Round robin | 172.47 ms (3.4%) |
+| Round robin, blocks 2 to 25 copied | 173.70 ms (3.7%) |
+| Simulation | 173.46 ms (4.0%) |
+| Simulation, row quantize on 64 rows | 172.98 ms (3.4%) |
+| Simulation, row quantize on 32 rows | 173.62 ms (3.6%) |
+| Simulation, blocks 2 to 25 copied | 174.46 ms (4.7%) |
+| Simulation, costs measured in this run | 173.75 ms (3.8%) |
 
-From the table, the decoder had little to hide: 1% to 2% of SM time in every arm. The arms differ by less than the same arm moves between runs (203.76 ms to 214.42 ms for round robin), so no schedule is measurably faster. A row quantize of 128 rows of the SwiGLU output takes 0.45 ms and all 16 w2 tiles of those rows wait for it, so we also ran it on 64 and 32 rows; 32 rows was slower in both runs, so it stays at 128. We keep the simulated, copied queues, since they build the 26 blocks of 84 tiles in seconds, which the one launch below needs.
+From the table, the decoder has little to hide at 12 tiles: 3.4% to 4.7% of SM time, and every arm is within 1.2% of round robin. All 84 tiles in one launch are another matter. In a separate run of two DiT blocks and the decoder on 84 tiles in one launch, the launch took 1,471.6 ms with every queue simulated and 1,391.9 ms with every queue round robin, and nearly all of the difference was w2: 401 ms of work per SM against 284 ms. Round robin puts the 16 column tiles of a w2 row block on neighboring SMs at the same depth of their queues, so they run together and share the row block's 2 MB of int8 rows in L2. We think the simulation spreads them out in time, so they read those rows from DRAM more often. So the decoder keeps round robin (`decoder.DEC_MODE`), and the DiT keeps its simulated queues. Row quantizes of 64 and 32 rows were no faster, so they stay at 128 rows.
 
 ![dec_bubbles](../img/dec_bubbles.png)
 
@@ -158,23 +190,25 @@ This table shows the time of the same run.
 
 | Launch | Time |
 |---|---:|
-| The 2 DiT blocks alone | 30.53 ms |
-| The 2 DiT blocks, head and decoder input | 33.80 ms |
-| The decoder alone, 26 blocks of 84 tiles | 1,523.03 ms |
-| Two launches | 1,556.83 ms |
-| One launch | 1,560.97 ms |
+| The 2 DiT blocks alone | 30.18 ms |
+| The 2 DiT blocks, head and decoder input | 33.06 ms |
+| The decoder alone, 26 blocks of 84 tiles | 1,348.00 ms |
+| Two launches | 1,381.06 ms |
+| One launch | 1,363.91 ms |
 
-From the table, one launch takes the same time as two: it is 4.1 ms slower here, 0.3%, within what the decoder varies between runs, and its SMs are not working 2.8% of the time. The head and the decoder input add 3.3 ms. The decoder on all 84 tiles at once takes 1.52 s, against 7 calls of 12 tiles at about 207 ms each in the runs above, 1.45 s, so it is about 5% slower. We think this is because the intermediates of 84 tiles no longer fit in the 128 MB L2: the int8 rows of 12 tiles are 44 MB and of 84 tiles 309 MB.
+From the table, one launch is 17.1 ms faster than two, 1.2%, and its SMs are not working 3.3% of the time. The head and the decoder input add 2.9 ms. The decoder on all 84 tiles at once takes 1.35 s, against 7 calls of 12 tiles at 172.5 ms each in the bubbles run above, 1.21 s, so it is about 12% slower. We think this is because the intermediates of 84 tiles no longer fit in the 128 MB L2: the int8 rows of 12 tiles are 44 MB and of 84 tiles 309 MB.
 
-`baseline/one_launch.py` runs this inside FastVideo's own 832x480 request with the real weights (`fastvideo_capacity.py --swap one`). In arm `one_launch` the first 7 steps run their 50 blocks in one launch each, as `dit_swap.py` does, and the last step runs its 50 blocks, the head, the decoder input and the 26 decoder blocks of all 84 tiles in one launch. Each decode call then takes its tiles' rows from that launch. FastVideo still runs its own head and scheduler step, which the audio needs. Arm `megakernel` launches the DiT per step and our decoder per call. This table shows two runs, each request after a warmup in the same process. `megakernel`'s times leave out its 2.5 s of checks against FastVideo's blocks.
+`baseline/one_launch.py` runs this inside FastVideo's own 832x480 request with the real weights (`fastvideo_capacity.py --swap one`). In arm `one_launch` the first 7 steps run their 50 blocks in one launch each, as `dit_swap.py` does, and the last step runs its 50 blocks, the head, the decoder input and the 26 decoder blocks of all 84 tiles in one launch. Each decode call then takes its tiles' rows from that launch. FastVideo still runs its own head and scheduler step, which the audio needs. Arm `megakernel` launches the DiT per step and our decoder per call. This table shows two runs, each request after a warmup in the same process. `megakernel`'s times leave out its 2.5 to 2.7 s of checks against FastVideo's blocks.
 
 | Arm | Request, run 1 | Request, run 2 | Denoising, run 2 | Video decoding, run 2 |
 |---|---:|---:|---:|---:|
-| FastVideo | 11.10 s | 11.12 s | 8.84 s | 1.89 s |
-| `megakernel`: the DiT per step, the decoder per call | 9.05 s | 9.07 s | 6.44 s | 2.23 s |
-| `one_launch`: the last step and the decoder in one launch | 9.11 s | 9.10 s | 8.68 s | 0.03 s |
+| FastVideo | 11.22 s | 11.08 s | 8.79 s | 1.88 s |
+| `megakernel`: the DiT per step, the decoder per call | 8.23 s | 8.08 s | 6.38 s | 1.30 s |
+| `one_launch`: the last step and the decoder in one launch | 8.46 s | 8.32 s | 7.89 s | 0.03 s |
 
-From the table, one launch takes the same time as separate launches, 9.10 s against 9.07 s, and both are 1.2x faster than FastVideo. Each DiT launch takes 0.80 s for 50 blocks, 16.0 ms a block inside FastVideo's process, and the last launch of `one_launch` takes 3.0 s. The decoder's 84 tiles take about 2.2 s in FastVideo's process against 1.52 s in our test, as Milestone 3 found for the decoder in that process.
+From the table, `megakernel` is 1.37x faster than FastVideo in run 2, and `one_launch` 1.33x. Each DiT launch takes 0.79 to 0.81 s for 50 blocks, about 16 ms a block inside FastVideo's process. Our decoder's 7 calls of 12 tiles take 1.30 s there, against 1.88 s for FastVideo's decoder, and against 1.21 s for the same 7 calls in our test (172.5 ms each, in the bubbles run). Before the decoder changes the same calls took 2.23 s in FastVideo's process and 1.45 s in our test; we have not checked which change closed most of that gap.
+
+`one_launch` is now 0.24 s slower than `megakernel`. Its last launch takes 2.27 s, so the decoder's 84 tiles take about 1.48 s in it, against 1.30 s for 7 calls of 12 tiles. That is close to the 12% the 84 tiles lose in our test above.
 
 The checks in that run, all on its real inputs:
 
@@ -196,7 +230,7 @@ This table shows an 832x480 request. FastVideo is measured in its pipeline (`res
 | Writing the mp4 | 0.24 s | 0.24 s |
 | Request | 10.8 s (10.0 s with kernels.cu) | 7.7 s |
 
-The estimate leaves out the DiT's work outside the 50 blocks of each forward, such as the embeddings and the final layer. FastVideo's 21.9 ms per block includes it, so our estimate is a little low. We have not run our DiT inside FastVideo. In Milestone 3 our decoder kernels ran up to 1.7x slower inside the FastVideo process than in a fresh one, and we have not found why, so the real request may be slower than this.
+The estimate leaves out the DiT's work outside the 50 blocks of each forward, such as the embeddings and the final layer. FastVideo's 21.9 ms per block includes it, so our estimate is a little low. With our own decoder at the 1.30 s it takes in FastVideo's process, the estimate is 7.8 s. FastVideo's own request with our DiT and decoder took 8.1 s (the section above).
 
 ### Ceilings
 
@@ -221,17 +255,19 @@ A 128x128 NVFP4 tile does 228 FLOP per byte it loads, so at 5.9 to 7.0 TB/s of L
 5. The attention quantize computes the pooled q, k and v that VSA pool did, on the same chunks in the same order, so the pool stage is gone.
 6. The decoder's row quantize does its 4-lane transform with 3 shuffles instead of 4, with the same sums bit for bit.
 7. This branch has main at `7c64deb` merged in: the 50 blocks of a step in one launch (`build_layers`), the select that computes the gate's coarse attention, and running our DiT inside FastVideo (`baseline/dit_swap.py`). Our GEMM loads each block's weights by layer.
-8. The bubbles are hidden as described above: waits per head group and per row, blocks handed over row tile by row tile, a second wait slot per instruction, and queues from `simulate_assign` for both the DiT and the decoder.
+8. The bubbles are hidden as described above: waits per head group and per row, blocks handed over row tile by row tile, a second wait slot per instruction, and queues from `simulate_assign` for the DiT. The decoder's queues are round robin, built for two blocks and copied for the rest.
 9. The last step's DiT blocks and the video decoder run in one launch, with the two new ops `DIT_HEAD` and `DEC_INPUT` between them.
+10. The video decoder's ops are faster, as described in the decoder section above. Its INT8 GEMMs (`ops/dec_gemm.cuh`) use a 256x128 tile, the loader prefetches what the epilogue reads into L2, and the epilogue loads its scales and gates once per tile. SiLU and the int8 quantize divide without the branch of `__fdiv_rn` (`ops/dec_div.cuh`). Attention (`ops/dec_attn.cuh`) updates its softmax once per 64 keys and overlaps it with the next page's q k^t. The row quantize waits for a ring slot's release before its fill.
 
 ### What did not help
 
-- A 128x256 tile for the decoder's INT8 GEMMs was no faster, so they keep 128x128.
-- Loading the RoPE tables before the QKV mainloop ends was slower, because it spilled.
+- Loading the RoPE tables into registers before the QKV mainloop ends was slower, because it spilled.
 
 ### Correctness
 
-Every test in `megakernel/src/tests` passes on this branch. Attention is no longer bit-exact with main, because we changed a division to `rcp.approx`. Its relative L2 error against FastVideo's attention at 832x480 went from 2.69e-5 to 2.73e-5, against the test's limit of 5e-3.
+Every test in `megakernel/src/tests` passed on this branch before the decoder changes. Attention is no longer bit-exact with main, because we changed a division to `rcp.approx`. Its relative L2 error against FastVideo's attention at 832x480 went from 2.69e-5 to 2.73e-5, against the test's limit of 5e-3.
+
+After the decoder changes we ran the decoder's tests and the two tests of the DiT and the decoder in one launch: `dec_gemm`, `dec_rowquant`, `dec_attn`, `dec_div`, `dec_block`, `dec_bubbles`, `dit_dec_launch` and `dit_dec_pipeline`. All pass. The GEMMs still match kernels.cu bit for bit, and the row quantize's int8 rows and scales still match. Decoder attention is within 2.80e-4 relative L2 error of PyTorch's, against the test's limit of 1e-3, the same as before. The DiT's ops did not change, and we did not run their tests again.
 
 ### Reproduce
 
@@ -259,6 +295,40 @@ modal run megakernel/src/tests/dec_bubbles_modal.py --args "12 26"
 
 ```bash
 modal run megakernel/src/tests/dit_dec_pipeline_modal.py --args "2 26"
+```
+
+The decoder's ops, each against kernels.cu, and the decoder's two divisions over all their inputs:
+
+```bash
+modal run megakernel/src/tests/dec_gemm_modal.py
+```
+
+```bash
+modal run megakernel/src/tests/dec_rowquant_modal.py
+```
+
+```bash
+modal run megakernel/src/tests/dec_attn_modal.py
+```
+
+```bash
+modal run megakernel/src/tests/dec_div_modal.py
+```
+
+`dec_gemm_modal.py --ncu w1` profiles one linear's launch with Nsight Compute and saves the report next to the output.
+
+The decoder block charts take two runs of FastVideo's 1344x768 request, one under nsys and one under ncu, each tracing only FastVideo's decode of one clip. `--profile-block` also saves our block 0's cycle counts and step times to the nsys run. Then `megakernel/src/tests/dec_charts.py` draws the charts from the two runs' folders, `runs/<id>` on the `h3-megakernel-cache` volume:
+
+```bash
+H3MK_FV_SRC=<checkout> modal run baseline/fastvideo_modal.py::go --run-id <nsys id> --nsys --args "--shapes 1344x768 --swap vae --arms megakernel --no-checks --profile-block"
+```
+
+```bash
+H3MK_FV_SRC=<checkout> modal run baseline/fastvideo_modal.py::go --run-id <ncu id> --ncu "--metrics sm__cycles_active.avg,sm__cycles_active.min,sm__cycles_active.max,sm__cycles_elapsed.avg" --args "--shapes 1344x768 --swap vae --arms megakernel --no-checks --profile-block"
+```
+
+```bash
+python megakernel/src/tests/dec_charts.py <nsys run folder> img/final_chart <ncu run folder>
 ```
 
 For FastVideo's request with every arm, from a FastVideo checkout at `ce970eb`:

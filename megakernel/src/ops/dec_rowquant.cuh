@@ -2,6 +2,7 @@
 
 #pragma once
 #include "../h3.cuh"
+#include "dec_div.cuh"
 
 struct DecRowquantOp : megakernel::NoOp<config> {
     static constexpr int opcode = OPCODE_DEC_ROWQUANT;
@@ -140,15 +141,12 @@ struct DecRowquantOp : megakernel::NoOp<config> {
         #pragma unroll
         for (int i = 0; i < R; ++i) {
             if (i >= live) continue;
-            const float s16 = __half2float(__float2half_rn(amax[i] / 127.f));
+            const float s16 = __half2float(__float2half_rn(amax[i] / 127.f)), rs = recip(s16);
             #pragma unroll
             for (int s = 0; s < STEPS; ++s) {
                 alignas(16) int8_t out[CHUNK];
                 #pragma unroll
-                for (int e = 0; e < CHUNK; ++e) {
-                    float x = s16 > 0.f ? rintf(__half2float(__float2half_rn(__fdiv_rn(v[i][s][e], s16)))) : 0.f;
-                    out[e] = static_cast<int8_t>(fminf(fmaxf(x, -128.f), 127.f));
-                }
+                for (int e = 0; e < CHUNK; ++e) out[e] = quantize(v[i][s][e], s16, rs);
                 *reinterpret_cast<int4 *>(q + (size_t)i * K + (s * THREADS + t) * CHUNK) = *reinterpret_cast<int4 *>(out);
             }
             if (t == 0) scale[i] = s16;
@@ -229,6 +227,9 @@ struct DecRowquantOp : megakernel::NoOp<config> {
             int8_t *a = reinterpret_cast<int8_t *>(g.dec_a.raw_ptr), *a_ffn = reinterpret_cast<int8_t *>(g.dec_a_ffn.raw_ptr);
             for (int u = wg; u < n; u += 2) {
                 const int slot = u % PAGES, pid = s.pid(slot), r = ins[1] + u * u_rows, live = end - r;
+                // the other warpgroup read this slot's previous unit: wait for its release first, or a warpgroup two
+                // fills ahead passes the full wait on the parity of a fill still in flight
+                if (u >= PAGES) kittens::wait(s.semaphores()[EMPTY + slot], (u / PAGES - 1) & 1);
                 kittens::wait(s.semaphores()[FULL + slot], (u / PAGES) & 1); // the loader waited for the producers
                 const void *page = s.pages[pid].data;
                 const size_t at = (size_t)r * DEC_HIDDEN;

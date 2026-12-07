@@ -67,10 +67,13 @@ def main():
         ("w2", DEC_W2, H, lambda xr: [ref.gemm_residual(a_ffn, s_ffn, *w2, gate[2 * BLOCK + 1], xr), xr][1:],
          lambda: [x]),
     ]
+    only = sys.argv[1:]  # e.g. `dec_gemm.py w1` under ncu: those linears, one launch each, no timing
     ok_all, timings = True, []
     for name, linear, cols, reference, outputs in cases:
+        if only and name not in only:
+            continue
         nodes = [DAG_Node(DecGemm(linear, m, n, BLOCK, f32_bits(EPS), 1), [])
-                 for m in range((ROWS + 127) // 128) for n in range(cols // 128)]
+                 for m in range((ROWS + 255) // 256) for n in range(cols // 128)]  # 256 x 128 tiles
         tensorize_instructions(globs, assign_to_sms("rr", schedule=Schedule(globs, nodes, DAG_Node(NoOp(), nodes))))
         ours = lambda: mk.h3(*globs.args())
         x.copy_(x0)
@@ -83,7 +86,8 @@ def main():
         ok_all &= ok
         print(f"{name:4s}  rows={ROWS}  cols={cols}  ops={len(nodes)}  bitwise_match={','.join(f'{m:.6f}' for m in same)}  "
               f"{'PASS' if ok else 'FAIL'}")
-        timings.append((name, gpu_ms(ours), gpu_ms(lambda: reference(xr))))
+        if not only:
+            timings.append((name, gpu_ms(ours), gpu_ms(lambda: reference(xr))))
 
     print("\ntime per call (ms), one 1344x768 decoder call")
     print(f"{'linear':>6}  {'ours':>8}  {'kernels.cu':>10}")

@@ -117,8 +117,8 @@ struct globals_t {
                                     kittens::tma::descriptor<kittens::st_hf<64, DEC_HEAD_DIM>, 1>,
                                     kittens::tma::descriptor<kittens::st_hf<16, DEC_HEAD_DIM>, 1>>; // [tiles, tokens, 32, 64], tokens are tma rows
     using dec_half_t = kittens::gl<kittens::half, 1, 1, -1, DEC_FFN>; // [rows, 8192]
-    using dec_i8_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_HIDDEN, kittens::st_fp8e4m3<128, 64>>; // int8 rows, fp8 = byte carrier
-    using dec_i8_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_FFN, kittens::st_fp8e4m3<128, 64>>;
+    using dec_i8_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_HIDDEN, kittens::st_fp8e4m3<256, 32>, kittens::st_fp8e4m3<128, 32>>; // int8 rows, fp8 = byte carrier: 32-byte k steps of 256 rows (a) or 128 (w)
+    using dec_i8_ffn_t = kittens::gl<kittens::fp8e4m3, 1, 1, -1, DEC_FFN, kittens::st_fp8e4m3<256, 32>, kittens::st_fp8e4m3<128, 32>>;
     using int_table_t = kittens::gl<int, 1, 1, -1, -1>;
 
 
