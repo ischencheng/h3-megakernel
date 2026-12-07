@@ -4,8 +4,17 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
 ### Performance Results
-![](img/final_charts/attr_chart_singleblock.png)
-![](img/bubbles_final_768.png)
+![](img/final_chart/attr_chart_singleblock.png)
+One diffusion transformer (DiT) block at 1344x768 goes from 64.7 ms in FastVideo to 41.4 ms in our megakernel, and fusing ops together saves the most.
+
+![](img/final_chart/bubbles_final_768.png)
+The same DiT block, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
+
+![](img/final_chart/dec_attr_chart_singleblock.png)
+One video decoder block at 1344x768 goes from 24.2 ms to 16.0 ms. Fusion saves 9.8 ms, though our GEMMs and attention are still 2.3 ms slower than FastVideo's.
+
+![](img/final_chart/dec_bubbles_final_768.png)
+The same decoder block, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
 ### Correctness Comparison
@@ -139,11 +148,20 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
 
 # Results
 
-### Before
+### Before the new GEMM
 ![](img/cumulative_per_stage.png)
+Before our new GEMM, the DiT block took 89.7 ms, slower than FastVideo's 64.7 ms, and lost the most time in the GEMMs.
 
-### After
+### After the new GEMM
 ![](img/cumulative_per_stage_ldmatrix.png)
+With the new GEMM the block dropped to 57.4 ms, now behind FastVideo only in FC1, FC2 and the out projection.
+
+### Final
+![](img/final_chart/cumulative_block_final.png)
+The final DiT block takes 41.4 ms, and every stage except the out projection beats FastVideo's.
+
+![](img/final_chart/dec_cumulative_block_final.png)
+The final decoder block takes 16.0 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own.
 
 
 # Glossary
