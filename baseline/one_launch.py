@@ -12,7 +12,6 @@ from fastvideo.pipelines.basic.minimax_h3.stages import minimax_h3_denoising as 
 import dit_swap
 import full_swap
 import vae_swap
-from harness import check
 from pipeline import DecoderInput, Head, append_decoder, decoder_index_maps, decoder_input_reference, fake_vae
 from stages.video_decoder import fused_block
 
@@ -35,7 +34,7 @@ class Rows:
             one.checked_input = True
             torch.cuda.synchronize()
             ref = decoder_input_reference(g.head_v, one.din_now(), g.din_vidx[rows], g.din_lidx[rows])
-            row = {"tiles": x.shape[0], "decoder_input_vs_fastvideo": check.error_stats(ref, x.reshape(n, -1).float()),
+            row = {"tiles": x.shape[0], "decoder_input_vs_fastvideo": vae_swap.error_stats(ref, x.reshape(n, -1).float()),
                    "x0_step_max_err": one.euler_err}
             one.one_checks.append(row)
             print("one launch check", row, flush=True)

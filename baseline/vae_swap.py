@@ -8,11 +8,17 @@ from pathlib import Path
 import torch
 from fastvideo.models.vaes import minimax_h3_video as vae
 
-from harness import check
 from stages.video_decoder import fused_block, megakernel
 
 ARMS = ("fastvideo", "fused", "megakernel")
 _DECODE_CLIP = vae.AutoencoderKLMiniMaxH3._decode_clip
+
+
+# rel_l2 = ||y - ref|| / ||ref||, max_over_rms = max|y - ref| / rms(ref)
+def error_stats(y, ref):
+    diff = y.float() - ref
+    rms = ref.pow(2).mean().sqrt().item()
+    return {"rel_l2": diff.norm().item() / ref.norm().item(), "max_over_rms": diff.abs().max().item() / rms}
 
 
 # MiniMaxH3VideoViTDecoder3d.forward with the fused blocks, or with all blocks in one megakernel launch
@@ -201,11 +207,11 @@ class VaeSwap:
         ref = fused_block.reference_fp32(block, block_in, rotary_emb)
         x = block_in.float()
         row = {"block": index, "rows": x.shape[0] * x.shape[1], "input_dtype": str(block_in.dtype),
-               "branch_vs_fp32": check.error_stats(ours.float() - x, ref - x),
-               "fastvideo_branch_vs_fp32": check.error_stats(fastvideo - x, ref - x),
-               "branch_vs_fastvideo": check.error_stats(ours.float() - x, fastvideo - x),
-               "out_vs_fp32": check.error_stats(ours.float(), ref),
-               "fastvideo_out_vs_fp32": check.error_stats(fastvideo, ref)}
+               "branch_vs_fp32": error_stats(ours.float() - x, ref - x),
+               "fastvideo_branch_vs_fp32": error_stats(fastvideo - x, ref - x),
+               "branch_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
+               "out_vs_fp32": error_stats(ours.float(), ref),
+               "fastvideo_out_vs_fp32": error_stats(fastvideo, ref)}
         row["passes"] = check.passes(row["branch_vs_fp32"], row["fastvideo_branch_vs_fp32"])
         self.checks.append(row)
         print("vae check", row, flush=True)
@@ -224,9 +230,9 @@ class VaeSwap:
             fastvideo = _by_tiles(block, fastvideo, rotary_emb)
         x = blocks_in.float()
         row = {"blocks": len(dec.transformer_blocks), "rows": x.shape[0] * x.shape[1],
-               "megakernel_vs_fastvideo": check.error_stats(ours.float() - x, fastvideo - x),
-               "fused_vs_fastvideo": check.error_stats(fused - x, fastvideo - x),
-               "megakernel_vs_fused": check.error_stats(ours.float() - x, fused - x)}
+               "megakernel_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
+               "fused_vs_fastvideo": error_stats(fused - x, fastvideo - x),
+               "megakernel_vs_fused": error_stats(ours.float() - x, fused - x)}
         row["passes"] = check.passes(row["megakernel_vs_fastvideo"], row["fused_vs_fastvideo"])
         self.checks.append(row)
         print("vae check", row, flush=True)
