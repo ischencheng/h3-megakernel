@@ -5,6 +5,12 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 
 For information on how to run the project, please see [QUICKSTART.md](QUICKSTART.md).
 
+### Presentations
+
+- [Project pitch](presentations/pitch.pdf)
+- [Milestone 1](presentations/ms1.pdf), [Milestone 2](presentations/ms2.pdf), [Milestone 3](presentations/ms3.pdf)
+- [Final presentation](presentations/final.pdf)
+
 ### Performance Results
 ![](img/final_chart/bubbles_final_768.png)
 One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
