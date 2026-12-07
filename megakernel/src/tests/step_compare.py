@@ -43,7 +43,7 @@ def launch_parts(path):
 def main():
     out = Path(sys.argv[1])
     runs = [a.split("=", 1) for a in sys.argv[2:]]
-    fig, axes = plt.subplots(1, len(runs), figsize=(4.6 * len(runs), 4.6), dpi=150, sharey=False)
+    fig, axes = plt.subplots(1, len(runs), figsize=(max(4.6 * len(runs), 9), 4.6 if len(runs) > 1 else 5.4), dpi=150, sharey=False)
     axes = np.atleast_1d(axes)
     print(f"{'size':14} {'part':8} {'one launch ms':>14} {'FastVideo ms':>13}")
     for ax, (label, run) in zip(axes, runs):
@@ -69,11 +69,13 @@ def main():
             ax.spines[side].set_visible(False)
         for side in ("left", "bottom"):
             ax.spines[side].set_color(GRID)
-    fig.legend(*axes[0].get_legend_handles_labels(), frameon=False, fontsize=9, loc="upper right", ncol=2)
-    fig.suptitle("Each denoising step and the video decode: one launch against FastVideo's kernels (nsys). "
+    one = len(runs) == 1  # one panel: the title wraps, the legend goes under it
+    fig.legend(*axes[0].get_legend_handles_labels(), frameon=False, fontsize=9, ncol=2,
+               **({"loc": "upper left", "bbox_to_anchor": (0.01, 0.92)} if one else {"loc": "upper right"}))
+    fig.suptitle("Each denoising step and the video decode: one launch against FastVideo's kernels (nsys)." + ("\n" if one else " ") +
                  "FastVideo's decode is its whole VAE decode; the launch's, its decoder input and 26 blocks",
                  x=0.01, ha="left", fontsize=10, color=INK)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.tight_layout(rect=(0, 0, 1, 0.9 if one else 0.93))
     fig.savefig(out, facecolor="white")
     print(f"wrote {out}")
 
