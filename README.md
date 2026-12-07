@@ -116,6 +116,12 @@ Fusing ops together saves the most in both blocks. In the DiT, faster kernels sa
 
 # Iterations and Improvements
 
+### Compiler
+scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
+
+### Runtime
+warp roles and stuff
+
 ### Diffusion transformer block
 
 ![](img/cumulative_per_stage.png)
@@ -140,11 +146,6 @@ Each decoder op of one 1344x768 call, timed alone, before and after our last rou
 * **Prefetching**: the loader pulls the residual rows and RoPE tables that the epilogue needs into L2 ahead of time, which took the out projection from 1.45 ms to 0.89 ms.
 * **Division**: SiLU and the int8 quantize divide with a fast reciprocal instead of `__fdiv_rn`, with the same results as `__fdiv_rn`.
 * **Attention**: the softmax is updated once per 64 keys instead of every 16, and overlaps with the next page's matrix multiply.
-
-### What did not help
-* Batching writes through a storer warp (see Part 1).
-* Loading the RoPE tables into registers early, which spilled.
-* Simulated queues for the decoder: with all 84 tiles, W2 got 40% slower, likely because its tiles no longer shared their input rows in L2.
 
 # Our Work
 
