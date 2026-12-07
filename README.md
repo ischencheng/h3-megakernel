@@ -149,20 +149,23 @@ Each decoder op of one 1344x768 call, timed alone, before and after our last rou
 
 # Our Work
 
-DiT, per block (10 ops):
-- NORM_MOD_QUANT
-- GEMM_QKV
-- ATTN_QUANT
-- VSA_SELECT
-- ATTN_SPARSE
-- ATTN_GATE
-- GEMM_OUT
-- NORM_MOD_QUANT
-- GEMM_FC1
-- GEMM_FC2
-
-after 400th dit transformer and first decoder:
+Each of the 8 denoising steps runs DIT_STEP, then 50 DiT blocks, then DIT_HEAD:
+- DIT_STEP: from the second step on, the scheduler update of the latents from the step before's velocity; then proj_in on the video and audio latents
 - DIT_HEAD: the DiT's norm_out and proj_out, 5376 → 96
+
+DiT, per block (9 op types, 10 steps):
+- NORM_MOD_QUANT (x, norm1): adaLN norm and modulation, NVFP4 quantize
+- GEMM_QKV: epilogue does QK-norm and RoPE
+- ATTN_QUANT: NVFP4 quantize of q, k and v, plus the mean of each tile for VSA
+- VSA_SELECT: scores the pooled tiles, picks the top-k key tiles, and computes the coarse attention output
+- ATTN_SPARSE: FP4 attention over the selected key tiles only
+- ATTN_GATE: adds the gated coarse output, NVFP4 quantize
+- GEMM_OUT: epilogue does the gated residual
+- NORM_MOD_QUANT (x, norm2)
+- GEMM_FC1: epilogue does SwiGLU and NVFP4 quantize
+- GEMM_FC2: epilogue does the gated residual
+
+Between the last DiT block and the first decoder block:
 - DEC_INPUT: the final update to clean latents, VAE denormalize, post_quant_conv and proj_in, plus the register and cls tokens
 
 Decoder, per block (3 op types, 9 steps):
