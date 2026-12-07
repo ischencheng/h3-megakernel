@@ -9,6 +9,7 @@ This script creates a FastVideo submodule and downloads the weights into a cache
 
 ```bash
 git clone https://github.com/ischencheng/h3-megakernel.git && cd h3-megakernel
+python3 -m venv .venv && source .venv/bin/activate
 ./setup.sh
 export H3MK_FV_SRC=$PWD/FastVideo   
 ```
