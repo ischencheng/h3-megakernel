@@ -5,6 +5,7 @@ Modal typically gives $30 in free GPU credits per month. A run of our project wi
 
 ## Setup
 
+This script creates a FastVideo submodule and downloads the weights into a cache on Modal so we only have to do that once.
 
 ```bash
 git clone https://github.com/ischencheng/h3-megakernel.git && cd h3-megakernel
