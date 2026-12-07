@@ -4,7 +4,7 @@ import vae_swap
 
 ARMS = {"fastvideo": ("fastvideo", "fastvideo"), "dit": ("megakernel", "fastvideo"),
         "decoder": ("fastvideo", "megakernel"), "megakernel": ("megakernel", "megakernel"),
-        "fused_decoder": ("fastvideo", "fused"), "best": ("megakernel", "fused")}  # fused = stages/video_decoder kernels
+        "fused_decoder": ("fastvideo", "fused"), "best": ("megakernel", "fused")}  # fused = vae_fused.py's kernels
 
 
 class FullSwap:

@@ -12,9 +12,8 @@ from fastvideo.pipelines.basic.minimax_h3.stages import minimax_h3_denoising as 
 import dit_swap
 import full_swap
 import vae_swap
-from harness import check
 from pipeline import DecoderInput, Head, append_decoder, decoder_index_maps, decoder_input_reference, fake_vae
-from stages.video_decoder import fused_block
+import vae_fused
 
 bf16 = torch.bfloat16
 ARMS = {**full_swap.ARMS, "one_launch": ("megakernel", "megakernel")}
@@ -35,7 +34,7 @@ class Rows:
             one.checked_input = True
             torch.cuda.synchronize()
             ref = decoder_input_reference(g.head_v, one.din_now(), g.din_vidx[rows], g.din_lidx[rows])
-            row = {"tiles": x.shape[0], "decoder_input_vs_fastvideo": check.error_stats(ref, x.reshape(n, -1).float()),
+            row = {"tiles": x.shape[0], "decoder_input_vs_fastvideo": vae_swap.error_stats(ref, x.reshape(n, -1).float()),
                    "x0_step_max_err": one.euler_err}
             one.one_checks.append(row)
             print("one launch check", row, flush=True)
@@ -191,7 +190,7 @@ class OneLaunch(full_swap.FullSwap):
         pos = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2)[None]
         pos = torch.cat([pos, pos.new_zeros((1, dec.num_register_tokens + 1, 3))], dim=1)
         cos, sin = dec.rope(pos)
-        return tuple(t.reshape(tokens, fused_block.ROTARY).float().contiguous() for t in (cos, sin))
+        return tuple(t.reshape(tokens, vae_fused.ROTARY).float().contiguous() for t in (cos, sin))
 
     # decode calls: the warmup builds the launch after its first; a one_launch request reads its rows
     def decode_clip(self, module, z):

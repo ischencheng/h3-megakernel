@@ -28,7 +28,7 @@ image = (
     .run_commands("uv pip install ninja")  # torch.utils.cpp_extension.load needs it
     .add_local_dir(ROOT / "megakernel", "/root/h3mk/megakernel", ignore=["**/__pycache__/**"])
     .add_local_dir(ROOT / "ThunderKittens" / "include", "/root/h3mk/ThunderKittens/include")
-    .add_local_dir(ROOT / "stages" / "video_decoder", "/root/h3mk/stages/video_decoder", ignore=["**/__pycache__/**"])
+    .add_local_dir(ROOT / "baseline", "/root/h3mk/baseline", ignore=["**/__pycache__/**", "nvbit_cta/**"])
 )
 app = modal.App("dit_steps_test")
 

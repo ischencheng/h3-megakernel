@@ -1,3 +1,4 @@
+// From Hazy Research's Megakernels (include/launcher.cuh, MIT, see LICENSE); unchanged.
 #pragma once
 
 #include "kittens.cuh"

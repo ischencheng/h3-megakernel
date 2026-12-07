@@ -1,4 +1,4 @@
-# the h3 video decoder block as eight kernels (kernels.cu) and fastvideo's attention
+# the h3 video decoder block as eight kernels (vae_fused.cu) and fastvideo's attention
 import functools
 import hashlib
 import os
@@ -22,7 +22,7 @@ def ext():
 
     return load(
         name="h3mk_video_decoder",
-        sources=[str(HERE / "kernels.cu")],
+        sources=[str(HERE / "vae_fused.cu")],
         extra_include_paths=_cutlass_include(),
         extra_cuda_cflags=["-O3", "-std=c++17", "--expt-relaxed-constexpr", "-gencode=arch=compute_120a,code=sm_120a",
                            "-DNDEBUG", "-Xptxas=-v"],
@@ -33,8 +33,8 @@ def ext():
 
 
 def _build_dir():
-    # one folder per source version: ninja does not see a mounted kernels.cu as newer than the cached build
-    digest = hashlib.sha1((HERE / "kernels.cu").read_bytes()).hexdigest()[:12]
+    # one folder per source version: ninja does not see a mounted vae_fused.cu as newer than the cached build
+    digest = hashlib.sha1((HERE / "vae_fused.cu").read_bytes()).hexdigest()[:12]
     path = Path(os.environ.get("H3MK_EXT_DIR", "/tmp/h3mk-ext")) / f"video_decoder-{digest}"
     path.mkdir(parents=True, exist_ok=True)
     return str(path)

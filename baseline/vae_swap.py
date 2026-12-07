@@ -1,6 +1,10 @@
-# swaps the video decoder's blocks for stages/video_decoder; fastvideo compiles the decoder forward,
-# so the fused and megakernel arms run a copy of it, eagerly, for each _decode_clip call
+# swaps the video decoder's blocks for the eight fused kernels (vae_fused.py) or for its 26 blocks in one launch of the
+# h3 megakernel (megakernel/src/decoder.py); fastvideo compiles the decoder forward, so the fused and megakernel arms
+# run a copy of it, eagerly, for each _decode_clip call
+import functools
+import math
 import os
+import sys
 import time
 from itertools import groupby
 from pathlib import Path
@@ -8,11 +12,98 @@ from pathlib import Path
 import torch
 from fastvideo.models.vaes import minimax_h3_video as vae
 
-from harness import check
-from stages.video_decoder import fused_block, megakernel
+import vae_fused
+
+sys.path.insert(0, "/root/h3mk/megakernel/src" if Path("/root/h3mk").exists()
+                else str(Path(__file__).resolve().parents[1] / "megakernel" / "src"))
+from build import build
+from decoder import decoder_rows
+from instructions import DEC_BLOCKS, H3Globals
+from scheduler import set_queues
 
 ARMS = ("fastvideo", "fused", "megakernel")
 _DECODE_CLIP = vae.AutoencoderKLMiniMaxH3._decode_clip
+H, F = vae_fused.HIDDEN, 4 * vae_fused.HIDDEN
+
+
+# rel_l2 = ||y - ref|| / ||ref||, max_over_rms = max|y - ref| / rms(ref)
+def error_stats(y, ref):
+    diff = y.float() - ref
+    rms = ref.pow(2).mean().sqrt().item()
+    return {"rel_l2": diff.norm().item() / ref.norm().item(), "max_over_rms": diff.abs().max().item() / rms}
+
+
+# every stat within factor times the serving path's own error
+def passes(stats, bar, factor=2.0):
+    for key, value in stats.items():
+        if not math.isfinite(value) or value > factor * bar[key]:
+            return False
+    return True
+
+
+# tiles and tokens of the blocks' input, for a decoder input of [tiles, channels, frames, height, width]
+def decoder_shape(dec, x):
+    return x.shape[0], x.shape[2] * x.shape[3] * x.shape[4] + dec.num_register_tokens + 1
+
+
+@functools.cache
+def mk_ext():
+    return build(verbose=False)
+
+
+class Decoder:
+
+    def __init__(self, blocks):
+        assert len(blocks) == DEC_BLOCKS
+        dev = blocks[0].norm1.weight.device
+        packed = [vae_fused.Packed(b) for b in blocks]
+        # qkv, out and w1 rows of each block, then every block's w2; scales and biases follow the same order
+        self.weights = {
+            "dec_w": torch.cat([torch.cat([p.w_qkv, p.w_out, p.w1]) for p in packed]).view(torch.uint8),
+            "dec_w_ffn": torch.cat([p.w2 for p in packed]).view(torch.uint8),
+            "dec_wscale": torch.cat([torch.cat([p.s_qkv, p.s_out, p.s1]) for p in packed] + [p.s2 for p in packed]),
+            "dec_wbias": torch.cat([torch.cat([p.b_qkv, p.b_out, p.b1]) for p in packed] + [p.b2 for p in packed]),
+            "dec_norm": torch.stack([w for p in packed for w in (p.norm1, p.norm2)]),
+            "dec_gate": torch.stack([w for p in packed for w in (p.gate1, p.gate2)]),
+        }
+        self.eps = ([(p.eps1, p.eps2) for p in packed], [p.qk_eps for p in packed])
+        self.device = dev
+        self.runs = {}  # (tiles, tokens) -> globals with the instructions for that shape
+
+    def buffers(self, tiles, tokens):
+        rows, dev = tiles * tokens, self.device
+        half = lambda *shape: torch.empty(*shape, dtype=torch.half, device=dev)
+        return dict(dec_q=half(2 * tiles, tokens, 32, 64), dec_k=half(2 * tiles, tokens, 32, 64),
+                    dec_v=half(2 * tiles, tokens, 32, 64), dec_o=half(tiles, tokens, 32, 64), dec_h=half(rows, F),
+                    dec_a=torch.empty(rows, H, dtype=torch.uint8, device=dev), dec_s=torch.empty(rows, device=dev),
+                    dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
+                    dec_s_ffn=torch.empty(rows, device=dev))
+
+    def build(self, tiles, tokens, blocks=DEC_BLOCKS, timings=False):
+        """globals for the first `blocks` blocks; timings: keep every instruction's cycle counts"""
+        globs = H3Globals(device=self.device, **self.weights, **self.buffers(tiles, tokens))
+        # blocks 0 and 1 round robin, block 1 copied for the later blocks (decoder.decoder_rows)
+        set_queues(globs, *decoder_rows(globs, tiles, tokens, blocks, *self.eps), timings=timings)
+        return globs
+
+    def prepare(self, tiles, tokens):
+        if (tiles, tokens) not in self.runs:
+            self.runs[tiles, tokens] = self.build(tiles, tokens)
+        return self.runs[tiles, tokens]
+
+    @torch.no_grad()
+    def launch(self, globs, x, rotary_emb):
+        rows = x.shape[0] * x.shape[1]
+        globs.dec_x = x.view(rows, H)
+        globs.dec_cos, globs.dec_sin = (t.reshape(rows, vae_fused.ROTARY).float().contiguous() for t in rotary_emb)
+        # args() zeroes the barriers; torch's stream, not the legacy default one
+        mk_ext().h3(*globs.args(), stream=torch.cuda.current_stream())
+
+    # x is a contiguous fp32 [tiles, tokens, 2048], updated in place
+    @torch.no_grad()
+    def forward(self, x, rotary_emb):
+        self.launch(self.prepare(*x.shape[:2]), x, rotary_emb)
+        return x
 
 
 # MiniMaxH3VideoViTDecoder3d.forward with the fused blocks, or with all blocks in one megakernel launch
@@ -43,7 +134,7 @@ def decoder_forward(dec, packed, hidden_states, checker=None, mk=None, profile=N
         checked = checker is not None and index in checker.check_blocks
         block_in = hidden_states.clone() if checked else None
         # in place is safe, the concatenation above made a new fp32 tensor
-        hidden_states = fused_block.forward(block, packed[index], hidden_states, rotary_emb, inplace=True)
+        hidden_states = vae_fused.forward(block, packed[index], hidden_states, rotary_emb, inplace=True)
         if checked:
             checker.check(index, block, block_in, rotary_emb, hidden_states)
     hidden_states = dec.proj_out(dec.norm_out(hidden_states))[:, :num_patches, :]
@@ -86,10 +177,10 @@ class VaeSwap:
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         dec = module.decoder
         if self.packed is None:  # during the warmup, so neither the builds nor the packing are timed
-            self.packed = [fused_block.Packed(b) for b in dec.transformer_blocks]
-            fused_block.ext()
-            self.mk = megakernel.Decoder(dec.transformer_blocks)
-            megakernel.ext()
+            self.packed = [vae_fused.Packed(b) for b in dec.transformer_blocks]
+            vae_fused.ext()
+            self.mk = Decoder(dec.transformer_blocks)
+            mk_ext()
         compiled = dec.__dict__.get("forward")
         profile = None
         if self.profile_on and self.arm == "megakernel" and self.calls == 1:  # a whole clip, after the warmup
@@ -103,7 +194,7 @@ class VaeSwap:
         if self.arm == "fastvideo":
             # the megakernel's instructions for each input shape are built here, outside the timed arm
             forward = compiled or type(dec).forward.__get__(dec)
-            dec.forward = lambda x: (self.mk.prepare(*megakernel.shape(dec, x)), forward(x))[1]
+            dec.forward = lambda x: (self.mk.prepare(*decoder_shape(dec, x)), forward(x))[1]
         else:
             # the first clip is one latent frame, so check on the second
             checked = self.calls == 1 and self.arm not in self.checked and self.check_blocks
@@ -136,8 +227,8 @@ class VaeSwap:
         tiles, tokens = x.shape[:2]
         rows, dev = tiles * tokens, x.device
         x0, work = x.clone(), torch.empty_like(x)
-        cos, sin = (t.reshape(rows, fused_block.ROTARY).float().contiguous() for t in rotary_emb)
-        h3 = lambda g: megakernel.ext().h3(*g.args(), stream=torch.cuda.current_stream())
+        cos, sin = (t.reshape(rows, vae_fused.ROTARY).float().contiguous() for t in rotary_emb)
+        h3 = lambda g: mk_ext().h3(*g.args(), stream=torch.cuda.current_stream())
 
         def ready(g):
             g.dec_x, g.dec_cos, g.dec_sin = work.view(rows, -1), cos, sin
@@ -198,15 +289,15 @@ class VaeSwap:
         torch.cuda.synchronize()
         t0 = time.time()
         fastvideo = _by_tiles(block, block_in, rotary_emb)
-        ref = fused_block.reference_fp32(block, block_in, rotary_emb)
+        ref = vae_fused.reference_fp32(block, block_in, rotary_emb)
         x = block_in.float()
         row = {"block": index, "rows": x.shape[0] * x.shape[1], "input_dtype": str(block_in.dtype),
-               "branch_vs_fp32": check.error_stats(ours.float() - x, ref - x),
-               "fastvideo_branch_vs_fp32": check.error_stats(fastvideo - x, ref - x),
-               "branch_vs_fastvideo": check.error_stats(ours.float() - x, fastvideo - x),
-               "out_vs_fp32": check.error_stats(ours.float(), ref),
-               "fastvideo_out_vs_fp32": check.error_stats(fastvideo, ref)}
-        row["passes"] = check.passes(row["branch_vs_fp32"], row["fastvideo_branch_vs_fp32"])
+               "branch_vs_fp32": error_stats(ours.float() - x, ref - x),
+               "fastvideo_branch_vs_fp32": error_stats(fastvideo - x, ref - x),
+               "branch_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
+               "out_vs_fp32": error_stats(ours.float(), ref),
+               "fastvideo_out_vs_fp32": error_stats(fastvideo, ref)}
+        row["passes"] = passes(row["branch_vs_fp32"], row["fastvideo_branch_vs_fp32"])
         self.checks.append(row)
         print("vae check", row, flush=True)
         del fastvideo, ref
@@ -220,14 +311,14 @@ class VaeSwap:
         t0 = time.time()
         fused, fastvideo = blocks_in.clone(), blocks_in.clone()
         for index, block in enumerate(dec.transformer_blocks):
-            fused = fused_block.forward(block, packed[index], fused, rotary_emb, inplace=True)
+            fused = vae_fused.forward(block, packed[index], fused, rotary_emb, inplace=True)
             fastvideo = _by_tiles(block, fastvideo, rotary_emb)
         x = blocks_in.float()
         row = {"blocks": len(dec.transformer_blocks), "rows": x.shape[0] * x.shape[1],
-               "megakernel_vs_fastvideo": check.error_stats(ours.float() - x, fastvideo - x),
-               "fused_vs_fastvideo": check.error_stats(fused - x, fastvideo - x),
-               "megakernel_vs_fused": check.error_stats(ours.float() - x, fused - x)}
-        row["passes"] = check.passes(row["megakernel_vs_fastvideo"], row["fused_vs_fastvideo"])
+               "megakernel_vs_fastvideo": error_stats(ours.float() - x, fastvideo - x),
+               "fused_vs_fastvideo": error_stats(fused - x, fastvideo - x),
+               "megakernel_vs_fused": error_stats(ours.float() - x, fused - x)}
+        row["passes"] = passes(row["megakernel_vs_fastvideo"], row["fused_vs_fastvideo"])
         self.checks.append(row)
         print("vae check", row, flush=True)
         del fused, fastvideo

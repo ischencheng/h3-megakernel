@@ -1,3 +1,6 @@
+// From Hazy Research's Megakernels (include/megakernel.cuh, MIT, see LICENSE); we added tma.cuh, made the register
+// split optional (SETMAXNREG), moved the consumers' register increase to util.cuh, and pick each producer warp by its
+// index after the consumer warps, with the controller in the launcher's place when there is no launcher warp.
 #pragma once
 
 #include "kittens.cuh"

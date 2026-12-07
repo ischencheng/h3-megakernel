@@ -1,3 +1,6 @@
+// From Hazy Research's Megakernels (include/config.cuh, MIT, see LICENSE); we changed the instruction width, warp
+// counts, register split, shared memory and page count for the RTX PRO 6000, turned timing records on, made
+// GMEM_SPIN_LOOP_SLEEP_NANOS an int, and added TIMING_STORE_WIDTH for the stored timings.
 #pragma once
 
 #include "kittens.cuh"
@@ -41,9 +44,7 @@ struct default_config {
     static constexpr int NUM_THREADS = NUM_WARPS * ::kittens::WARP_THREADS;
     static constexpr int NUM_BLOCKS = 1;
     static constexpr int CLUSTER_BLOCKS = 1;
-    static constexpr int MAX_SHARED_MEMORY = 100000; // RTX PRO 60000
-
-    // static constexpr int MAX_SHARED_MEMORY = ::kittens::MAX_SHARED_MEMORY;
+    static constexpr int MAX_SHARED_MEMORY = 100000; // RTX PRO 6000
 
     // Shared memory declared statically
     static constexpr int SCRATCH_BYTES = 4096;

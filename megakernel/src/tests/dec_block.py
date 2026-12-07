@@ -1,5 +1,5 @@
 # test for decoder blocks in one launch: against the same instructions launched one step at a time, and against
-# kernels.cu with pytorch's attention
+# vae_fused.cu with pytorch's attention
 
 import sys
 from itertools import groupby
@@ -10,9 +10,9 @@ import torch.nn.functional as F
 
 SRC = Path(__file__).resolve().parents[1]
 ROOT = SRC.parents[1]
-sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "stages" / "video_decoder")]
+sys.path[:0] = [str(SRC), str(SRC / "tests"), str(ROOT / "baseline")]
 
-import fused_block
+import vae_fused
 from decoder import decoder_schedule, deps
 from instructions import DEC_BLOCKS, DEC_W_ROWS, H3Globals, NoOp
 from scheduler import DAG_Node, Schedule, assign_to_sms, tensorize_instructions
@@ -57,7 +57,7 @@ STEPS = ["rowquant norm1", "gemm qkv", "attn", "rowquant o", "gemm out", "rowqua
 
 
 def reference(ref, w, b, x, mark=lambda name: None):
-    # kernels.cu for the rowquants and gemms, pytorch's attention in fp16; mark(step) after each step
+    # vae_fused.cu for the rowquants and gemms, pytorch's attention in fp16; mark(step) after each step
     base, w2_at = b * DEC_W_ROWS, DEC_BLOCKS * DEC_W_ROWS + b * H
     lin = lambda lo, hi: (w["dec_w"][base + lo:base + hi].view(torch.int8), w["dec_wscale"][base + lo:base + hi],
                           w["dec_wbias"][base + lo:base + hi])
@@ -105,7 +105,7 @@ def per_step_ms(run, reps=5):
 
 
 def main():
-    mk, ref = build(), fused_block.ext()
+    mk, ref = build(), vae_fused.ext()
     torch.manual_seed(0)
     dev = torch.device("cuda")
     w = weights(dev)
@@ -145,7 +145,7 @@ def main():
     torch.cuda.synchronize()
     same = torch.equal(one["dec_x"], split["dec_x"])
 
-    # kernels.cu and pytorch attention, block by block
+    # vae_fused.cu and pytorch attention, block by block
     theirs = buffers(dev, x0, angle)
 
     def reference_run(mark=lambda name: None):
@@ -158,7 +158,7 @@ def main():
     rel_l2 = (diff.norm() / theirs["dec_x"].norm()).item()
     ok = same and rel_l2 < 1e-2
     print(f"blocks={BLOCKS}  rows={ROWS}  instructions={len(schedule.dag_nodes)}  launches_one_step_each={len(steps)}  "
-          f"one_launch_equals_step_launches={same}  rel_l2_vs_kernels.cu_and_sdpa={rel_l2:.2e}  {'PASS' if ok else 'FAIL'}")
+          f"one_launch_equals_step_launches={same}  rel_l2_vs_vae_fused.cu_and_sdpa={rel_l2:.2e}  {'PASS' if ok else 'FAIL'}")
 
     from timeline import print_timeline
     op = lambda code, word=None, val=None: (lambda ins: (ins[..., 0] == code) & ((ins[..., word] == val) if word else True))
@@ -167,16 +167,16 @@ def main():
     print(f"\ntime per call (ms), {BLOCKS} blocks of one 1344x768 decoder call")
     print(f"{'one launch':>26}  {gpu_ms(chained, 1, 5):.2f}")
     print(f"{'one launch per step':>26}  {gpu_ms(stepped, 1, 5):.2f}")
-    print(f"{'kernels.cu + torch sdpa':>26}  {gpu_ms(reference_run, 1, 5):.2f}")
+    print(f"{'vae_fused.cu + torch sdpa':>26}  {gpu_ms(reference_run, 1, 5):.2f}")
 
-    # each step alone: kernels.cu (and sdpa) against the same step as its own megakernel launch
+    # each step alone: vae_fused.cu (and sdpa) against the same step as its own megakernel launch
     assert len(steps) == len(STEPS) * BLOCKS
     theirs_ms, ours_ms = per_step_ms(reference_run), per_step_ms(stepped)
     print(f"\ntime per step (ms), summed over {BLOCKS} blocks, each step launched alone")
-    print(f"{'step':>16}  {'kernels.cu':>10}  {'megakernel':>10}  {'ratio':>6}")
+    print(f"{'step':>16}  {'vae_fused.cu':>12}  {'megakernel':>10}  {'ratio':>6}")
     for name in STEPS:
-        print(f"{name:>16}  {theirs_ms[name]:>10.3f}  {ours_ms[name]:>10.3f}  {ours_ms[name] / theirs_ms[name]:>5.2f}x")
-    print(f"{'total':>16}  {sum(theirs_ms.values()):>10.3f}  {sum(ours_ms.values()):>10.3f}")
+        print(f"{name:>16}  {theirs_ms[name]:>12.3f}  {ours_ms[name]:>10.3f}  {ours_ms[name] / theirs_ms[name]:>5.2f}x")
+    print(f"{'total':>16}  {sum(theirs_ms.values()):>12.3f}  {sum(ours_ms.values()):>10.3f}")
     if not ok:
         raise SystemExit(1)
 

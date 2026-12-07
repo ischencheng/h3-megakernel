@@ -1,5 +1,5 @@
-"""Plan step 1 (megakernel/results/one-launch-plan.md): several denoising steps' DiT blocks in one launch, each step
-reading its own AdaLN and norm_out tables through the step in LAYER_STEP_WORD, on random weights at 832x480.
+"""Several denoising steps' DiT blocks in one launch, each step reading its own AdaLN and norm_out tables through the
+step in LAYER_STEP_WORD, on random weights at 832x480.
 
 Checks, each on the same inputs:
   blocks:  x after a launch of 2 steps equals two launches of 1 step, each with that step's AdaLN tables, bit for bit
@@ -7,7 +7,7 @@ Checks, each on the same inputs:
   heads:   every step's head_v and head_a (a head per step, audio_proj_out on the tiles with audio rows) against
            FastVideo's eager norm_out + proj_out / audio_proj_out in PyTorch on that step's x with that step's table;
            the last step's also far from the one with step 0's table, and x unchanged by the heads
-  dit_step (plan step 3), with text, audio and video rows laid out as random_model's segments:
+  dit_step, with text, audio and video rows laid out as random_model's segments:
     op:      DIT_STEP launched alone: step 0's x against proj_in / audio_proj_in in fp32 PyTorch (rounded to bf16),
              the text rows and zero pad rows exactly; step 1's latents against MiniMaxH3Scheduler.step's update bit
              for bit, and its x as step 0's
@@ -25,7 +25,7 @@ import sys
 import torch
 
 from norm1 import build  # also puts megakernel/src on sys.path, so keep it first
-import dec_block as dec  # puts stages/video_decoder on sys.path
+import dec_block as dec  # puts baseline/ on sys.path
 from dit_block import _serialize, build_layers, compact_rows, random_model
 from instructions import DEC_BLOCKS
 from pipeline import (AUDIO, C, DEC_H, H, PATCH, DecoderInput, Head, append_decoder, decoder_index_maps,

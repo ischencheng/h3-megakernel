@@ -1,7 +1,7 @@
 # module for final combination of all 8 denoising steps and the video decoder into the Hazy framework: arm final runs
-# a request's whole DiT (every step's DIT_STEP, 50 blocks and head) and the video decoder in one megakernel launch
-# (megakernel/results/one-launch-plan.md). It replaces FastVideo's denoising stage: one launch, then the final latents
-# for FastVideo's video and audio decoding stages; the decode calls take the launch's decoder rows
+# a request's whole DiT (every step's DIT_STEP, 50 blocks and head) and the video decoder in one megakernel launch.
+# It replaces FastVideo's denoising stage: one launch, then the final latents for FastVideo's video and audio decoding
+# stages; the decode calls take the launch's decoder rows
 import functools
 import os
 import time

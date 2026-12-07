@@ -6,22 +6,17 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 For information on how to run the project, please see [QUICKSTART.md](QUICKSTART.md).
 
 ### Performance Results
-![](img/final_chart/attr_chart_singleblock.png)
-One diffusion transformer (DiT) block at 1344x768 goes from 64.7 ms in FastVideo to 41.4 ms in our megakernel, and fusing ops together saves the most.
-
 ![](img/final_chart/bubbles_final_768.png)
-The same DiT block, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
-
-![](img/final_chart/dec_attr_chart_singleblock.png)
-One video decoder block at 1344x768 goes from 24.2 ms to 16.0 ms. Fusion saves 9.8 ms, though our GEMMs and attention are still 2.3 ms slower than FastVideo's.
+One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
 
 ![](img/final_chart/dec_bubbles_final_768.png)
-The same decoder block, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
+One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
 ### Correctness Comparison
 https://github.com/user-attachments/assets/128ab2a3-eb40-4bc4-ab69-7a5b30be7b09
 
+The two videos use the same prompt and seed and look alike, but they are not identical pixel for pixel. Our kernels round intermediate results differently from FastVideo's, and the 8 denoising steps amplify those tiny differences.
 
 
 # Motivation
@@ -102,10 +97,16 @@ A whole 832x480 request with all 8 denoising steps and the video decoder in one 
 ![](img/final_chart/cumulative_block_final.png)
 The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
 
+![](img/final_chart/attr_chart_singleblock.png)
+Where the 23.3 ms saved on one DiT block at 1344x768 come from.
+
 ![](img/final_chart/dec_cumulative_block_final.png)
 The final decoder block takes 16.0 ms against 24.2 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own, while decoder attention is still 0.7 ms slower.
 
-Fusing ops together saves the most in both blocks. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still slower than FastVideo's, so fusion carries all of the gain. The waterfall charts at the top break this down.
+![](img/final_chart/dec_attr_chart_singleblock.png)
+Where the 8.2 ms saved on one decoder block at 1344x768 come from.
+
+Fusing ops together saves the most in both blocks: 13.2 ms in the DiT and 9.8 ms in the decoder. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still 2.2 ms slower than FastVideo's, so fusion carries all of the gain.
 
 # Iterations and Improvements
 
@@ -173,7 +174,8 @@ The megakernel directory is an extension of Hazy Research megakernels [repositor
 
 Here is a brief guide for understanding the code, what comes from the Hazy runtime, and what ops we have implemented
 
-- The `include/`directory includes the main Hazy runtime which is largely unchanged from their demo.
+- The `include/` directory is the Hazy runtime (MIT, `include/LICENSE`). Every file copied from Hazy starts with a comment that says so and lists our changes. We changed `config.cuh`, `megakernel.cuh`, `util.cuh`, `controller/controller.cuh` and `controller/timings_store.cuh`, and added `tma.cuh`; the rest is unchanged.
+- From Hazy's Python code, `src/scheduler.py` keeps its DAG and SM assignment functions, and `src/instructions.py` its `BaseGlobals`, `Instruction` and `NoOp` base classes. The header of each file lists which parts are Hazy's.
     - `include/megakernel.cuh` contains the only `__global__` kernel function - this is the megakernel aspect! 
     - `include/noop.cuh` defines the class structure for an operation. Think of what would typically be its own kernel launch as an operation instead, which SMs execute in turn as part of the megakernel.
     - See repo root `README` for explanation of each role within an operation. There are 12 roles / warps defined in an operation

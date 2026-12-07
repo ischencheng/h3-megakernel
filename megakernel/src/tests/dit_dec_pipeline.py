@@ -17,7 +17,7 @@ import sys
 import torch
 
 from norm1 import build, gpu_ms  # also puts megakernel/src on sys.path, so keep it first
-import dec_block as dec  # puts stages/video_decoder on sys.path
+import dec_block as dec  # puts baseline/ on sys.path
 from decoder import decoder_rows
 from dit_block import build_layers, random_model
 from instructions import DEC_BLOCKS, H3Globals
