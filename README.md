@@ -4,8 +4,17 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 * Tested on: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB
 
 ### Performance Results
-![](img/final_charts/attr_chart_singleblock.png)
-![](img/bubbles_final_768.png)
+![](img/final_chart/attr_chart_singleblock.png)
+One diffusion transformer (DiT) block at 1344x768 goes from 64.7 ms in FastVideo to 41.4 ms in our megakernel, and fusing ops together saves the most.
+
+![](img/final_chart/bubbles_final_768.png)
+The same DiT block, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
+
+![](img/final_chart/dec_attr_chart_singleblock.png)
+One video decoder block at 1344x768 goes from 24.2 ms to 16.0 ms. Fusion saves 9.8 ms, though our GEMMs and attention are still 2.3 ms slower than FastVideo's.
+
+![](img/final_chart/dec_bubbles_final_768.png)
+The same decoder block, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
 
 
 ### Correctness Comparison
@@ -74,33 +83,74 @@ Role:
 
 ### Part 2. Scheduling onto the SMs
 
+With the operations written, we still have to tell each SM what to run and when. All of this happens in Python on the host, before the single launch.
+
+![](img/scheduling.png)
+How one block becomes work for the SMs: ops are cut into instructions, instructions wait on counters, and each SM runs its own queue.
+
+First, each operation is cut into many small instructions, each covering one tile of its output: a 128x256 tile of a DiT GEMM, one head group and query block of attention, or 128 rows of a norm. A whole 832x480 request, 8 denoising steps of 50 DiT blocks plus the video decoder, comes out to about 24.7 million instructions, 131,603 per SM.
+
+Second, instructions wait on each other through counters in global memory. When an instruction finishes, it adds one to its counter, and an instruction that needs that output waits until the counter is full. We keep the counters fine-grained so work starts as soon as its own inputs are ready: attention for one head group starts once that group's q, k and v are done, and the next block's norm on 128 rows starts once those rows' FC2 is done, without waiting for the whole block.
 
 # Final Performance Analysis
 
+![](img/final_chart/request_832x480.png)
+A whole 832x480 request with all 8 denoising steps and the video decoder in one megakernel launch: 8.15 s against FastVideo's 11.35 s, 1.39x faster. Both come from the same run, each after a warmup request. The first request with our megakernel also builds the instructions, which takes 13 s.
+
+![](img/final_chart/cumulative_block_final.png)
+The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
+
+![](img/final_chart/dec_cumulative_block_final.png)
+The final decoder block takes 16.0 ms against 24.2 ms. QKV and W1 save the most, since FastVideo runs their norms, RoPE and SwiGLU as kernels of their own, while decoder attention is still 0.7 ms slower.
+
+Fusing ops together saves the most in both blocks. In the DiT, faster kernels save another 7.2 ms, while in the decoder our GEMMs and attention are still slower than FastVideo's, so fusion carries all of the gain. The waterfall charts at the top break this down.
+
 # Iterations and Improvements
 
-### Compiler
-scheduler tells sms when to run operations. developer (us) has to define the operations and their dependencies.
+### Diffusion transformer block
 
-### Runtime
-warp roles and stuff
+![](img/cumulative_per_stage.png)
+Before our new GEMM, the DiT block took 89.7 ms, slower than FastVideo's 64.7 ms, and lost the most time in the GEMMs.
+
+![](img/cumulative_per_stage_ldmatrix.png)
+With the new GEMM the block dropped to 57.4 ms, now behind FastVideo only in FC1, FC2 and the out projection.
+
+Getting from there to the final 41.4 ms took these changes:
+* **GEMMs**: a 128x256 tile that loads its fragments with `ldmatrix`, with the norm, RoPE, residual, SwiGLU and NVFP4 quantize done in the epilogue. We also found ptxas was ignoring our register split, so the consumer warps now really get 224 registers.
+* **No padding rows**: the linears only run on rows that hold tokens, 19.5% fewer rows at 832x480.
+* **Sparse attention**: the two halves of a query block run as separate streams, and each stream skips the keys that none of its rows select.
+* **Fewer ops**: the attention quantize also does the pooling for sparse attention, so the pool op is gone.
+* **Fewer bubbles and launches**: the finer waits from Part 2, then all 50 blocks of a step in one launch, and finally the whole request in one launch.
+
+### Video decoder
+
+![](img/dec_ops_before_after.png)
+Each decoder op of one 1344x768 call, timed alone, before and after our last round of decoder changes. Together they went from 19.8 ms to 16.7 ms.
+
+* **INT8 GEMMs**: a 256x128 tile instead of 128x128, so each tile does more math per byte it loads.
+* **Prefetching**: the loader pulls the residual rows and RoPE tables that the epilogue needs into L2 ahead of time, which took the out projection from 1.45 ms to 0.89 ms.
+* **Division**: SiLU and the int8 quantize divide with a fast reciprocal instead of `__fdiv_rn`, with the same results as `__fdiv_rn`.
+* **Attention**: the softmax is updated once per 64 keys instead of every 16, and overlaps with the next page's matrix multiply.
 
 # Our Work
 
-DiT, per block (10 ops):
-- NORM_MOD_QUANT
-- GEMM_QKV
-- ATTN_QUANT
-- VSA_SELECT
-- ATTN_SPARSE
-- ATTN_GATE
-- GEMM_OUT
-- NORM_MOD_QUANT
-- GEMM_FC1
-- GEMM_FC2
-
-after 400th dit transformer and first decoder:
+Each of the 8 denoising steps runs DIT_STEP, then 50 DiT blocks, then DIT_HEAD:
+- DIT_STEP: from the second step on, the scheduler update of the latents from the step before's velocity; then proj_in on the video and audio latents
 - DIT_HEAD: the DiT's norm_out and proj_out, 5376 → 96
+
+DiT, per block (9 op types, 10 steps):
+- NORM_MOD_QUANT (x, norm1): adaLN norm and modulation, NVFP4 quantize
+- GEMM_QKV: epilogue does QK-norm and RoPE
+- ATTN_QUANT: NVFP4 quantize of q, k and v, plus the mean of each tile for VSA
+- VSA_SELECT: scores the pooled tiles, picks the top-k key tiles, and computes the coarse attention output
+- ATTN_SPARSE: FP4 attention over the selected key tiles only
+- ATTN_GATE: adds the gated coarse output, NVFP4 quantize
+- GEMM_OUT: epilogue does the gated residual
+- NORM_MOD_QUANT (x, norm2)
+- GEMM_FC1: epilogue does SwiGLU and NVFP4 quantize
+- GEMM_FC2: epilogue does the gated residual
+
+Between the last DiT block and the first decoder block:
 - DEC_INPUT: the final update to clean latents, VAE denormalize, post_quant_conv and proj_in, plus the register and cls tokens
 
 Decoder, per block (3 op types, 9 steps):
@@ -136,15 +186,6 @@ Here is a brief guide for understanding the code, what comes from the Hazy runti
     - `vsa_select`
     - `attn_quant`
     - 
-
-# Results
-
-### Before
-![](img/cumulative_per_stage.png)
-
-### After
-![](img/cumulative_per_stage_ldmatrix.png)
-
 
 # Glossary
 
