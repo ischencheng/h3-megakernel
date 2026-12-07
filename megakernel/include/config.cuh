@@ -1,5 +1,6 @@
 // From Hazy Research's Megakernels (include/config.cuh, MIT, see LICENSE); we changed the instruction width, warp
-// counts, register split, shared memory and page count for the RTX PRO 6000, and added TIMING_STORE_WIDTH.
+// counts, register split, shared memory and page count for the RTX PRO 6000, turned timing records on, made
+// GMEM_SPIN_LOOP_SLEEP_NANOS an int, and added TIMING_STORE_WIDTH for the stored timings.
 #pragma once
 
 #include "kittens.cuh"

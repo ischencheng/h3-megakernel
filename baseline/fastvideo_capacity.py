@@ -72,8 +72,9 @@ def main():
                         help="only this rep runs inside cudaProfilerStart/Stop, for nsys or ncu; "
                              "with --arms, every arm after the warmup does")
     parser.add_argument("--arms", nargs="+", default=None,
-                        help="after one warmup, one request per arm of the --swap script: fastvideo, fused, "
-                             "megakernel (vae_swap.py) or fastvideo, megakernel (dit_swap.py)")
+                        help="after one warmup, one request per arm of the --swap script: fastvideo, final "
+                             "(final_mk.py); fastvideo, fused, megakernel (vae_swap.py); fastvideo, megakernel "
+                             "(dit_swap.py); the keys of full_swap.ARMS (full); or those and one_launch (one)")
     parser.add_argument("--swap", choices=("vae", "dit", "full", "one", "final"), default="final",
                         help="vae: the video decoder blocks (vae_swap.py), "
                              "dit: the 50 DiT blocks of a step in one megakernel launch (dit_swap.py), full: both "

@@ -15,6 +15,8 @@ from matplotlib.colors import to_rgb
 from matplotlib.patches import Patch
 
 ROOT = Path(__file__).resolve().parents[3]
+if len(sys.argv) < 2:
+    sys.exit("usage: python bubbles_plot.py <results dir> [out dir]")
 RES = Path(sys.argv[1])
 OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else None  # where the charts go; else img/ (RES with ours only)
 SMS, US = 188, 2  # SM rows, raster step in microseconds
