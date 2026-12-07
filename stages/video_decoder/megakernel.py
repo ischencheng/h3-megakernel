@@ -47,29 +47,36 @@ class Decoder:
         self.device = dev
         self.runs = {}  # (tiles, tokens) -> globals with the instructions for that shape
 
+    def buffers(self, tiles, tokens):
+        rows, dev = tiles * tokens, self.device
+        half = lambda *shape: torch.empty(*shape, dtype=torch.half, device=dev)
+        return dict(dec_q=half(2 * tiles, tokens, 32, 64), dec_k=half(2 * tiles, tokens, 32, 64),
+                    dec_v=half(2 * tiles, tokens, 32, 64), dec_o=half(tiles, tokens, 32, 64), dec_h=half(rows, F),
+                    dec_a=torch.empty(rows, H, dtype=torch.uint8, device=dev), dec_s=torch.empty(rows, device=dev),
+                    dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
+                    dec_s_ffn=torch.empty(rows, device=dev))
+
+    def build(self, tiles, tokens, blocks=DEC_BLOCKS, timings=False):
+        """globals for the first `blocks` blocks; timings: keep every instruction's cycle counts"""
+        globs = H3Globals(device=self.device, **self.weights, **self.buffers(tiles, tokens))
+        # blocks 0 and 1 round robin, block 1 copied for the later blocks (decoder.decoder_rows)
+        set_queues(globs, *decoder_rows(globs, tiles, tokens, blocks, *self.eps), timings=timings)
+        return globs
+
     def prepare(self, tiles, tokens):
         if (tiles, tokens) not in self.runs:
-            rows, dev = tiles * tokens, self.device
-            half = lambda *shape: torch.empty(*shape, dtype=torch.half, device=dev)
-            globs = H3Globals(device=dev, **self.weights, dec_q=half(2 * tiles, tokens, 32, 64),
-                              dec_k=half(2 * tiles, tokens, 32, 64), dec_v=half(2 * tiles, tokens, 32, 64),
-                              dec_o=half(tiles, tokens, 32, 64), dec_h=half(rows, F),
-                              dec_a=torch.empty(rows, H, dtype=torch.uint8, device=dev),
-                              dec_s=torch.empty(rows, device=dev),
-                              dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
-                              dec_s_ffn=torch.empty(rows, device=dev))
-            # blocks 0 and 1 round robin, block 1 copied for the later blocks (decoder.decoder_rows)
-            set_queues(globs, *decoder_rows(globs, tiles, tokens, DEC_BLOCKS, *self.eps), timings=False)
-            self.runs[tiles, tokens] = globs
+            self.runs[tiles, tokens] = self.build(tiles, tokens)
         return self.runs[tiles, tokens]
+
+    @torch.no_grad()
+    def launch(self, globs, x, rotary_emb):
+        rows = x.shape[0] * x.shape[1]
+        globs.dec_x = x.view(rows, H)
+        globs.dec_cos, globs.dec_sin = (t.reshape(rows, fused_block.ROTARY).float().contiguous() for t in rotary_emb)
+        ext().h3(*globs.args(), stream=torch.cuda.current_stream())  # args() zeroes the barriers  # torch's stream, not the legacy default one
 
     # x is a contiguous fp32 [tiles, tokens, 2048], updated in place
     @torch.no_grad()
     def forward(self, x, rotary_emb):
-        tiles, tokens = x.shape[:2]
-        globs = self.prepare(tiles, tokens)
-        rows = tiles * tokens
-        globs.dec_x = x.view(rows, H)
-        globs.dec_cos, globs.dec_sin = (t.reshape(rows, fused_block.ROTARY).float().contiguous() for t in rotary_emb)
-        ext().h3(*globs.args(), stream=torch.cuda.current_stream())  # args() zeroes the barriers  # torch's stream, not the legacy default one
+        self.launch(self.prepare(*x.shape[:2]), x, rotary_emb)
         return x
