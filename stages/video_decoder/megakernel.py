@@ -58,7 +58,7 @@ class Decoder:
                               dec_s=torch.empty(rows, device=dev),
                               dec_a_ffn=torch.empty(rows, F, dtype=torch.uint8, device=dev),
                               dec_s_ffn=torch.empty(rows, device=dev))
-            # blocks 0 and 1 by simulated list scheduling, copied for the later blocks (decoder.decoder_rows)
+            # blocks 0 and 1 round robin, block 1 copied for the later blocks (decoder.decoder_rows)
             set_queues(globs, *decoder_rows(globs, tiles, tokens, DEC_BLOCKS, *self.eps), timings=False)
             self.runs[tiles, tokens] = globs
         return self.runs[tiles, tokens]

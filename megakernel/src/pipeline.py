@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from decoder import dec_cost, decoder_rows
+from decoder import DEC_MODE, ROWS_PER_OP, dec_cost, decoder_rows
 from dit_block import DitBlockModel, build_layers
 from instructions import DecInput, DitHead, DitStep
 from scheduler import set_instructions
@@ -235,14 +235,15 @@ def set_head_and_input(g, head: Head, din: DecoderInput, vidx: torch.Tensor):
 
 def build_pipeline(models: list[DitBlockModel], head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
                    dec_blocks: int, mode: str = "sim", rq_rows: int = 128, timings: bool = True, vae=None, steps: int = 1,
-                   step=None):
+                   step=None, dec_mode: str = DEC_MODE):
     """one launch of the DiT blocks, DIT_HEAD, DEC_INPUT and dec_blocks decoder blocks; dec_weights: the decoder's
-    weight globals and rope tables for all its rows, dec_eps: (norm eps, qk eps) per block"""
+    weight globals and rope tables for all its rows, dec_eps: (norm eps, qk eps) per block; mode: the DiT's queues,
+    dec_mode: the decoder's"""
     g = build_layers(models, timings=timings, mode=mode, steps=steps, head=head_instruction(head), step=step)
-    return append_decoder(g, head, din, dec_weights, dec_eps, dec_blocks, mode, rq_rows, timings, vae)
+    return append_decoder(g, head, din, dec_weights, dec_eps, dec_blocks, dec_mode, rq_rows, timings, vae)
 
 
-def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps, dec_blocks: int, mode: str = "sim",
+def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps, dec_blocks: int, mode: str = DEC_MODE,
                    rq_rows: int = 128, timings: bool = True, vae=None, decode_clip=None, keep_blocks: bool = True,
                    dec_waves: int = 1):
     """build_layers' launch g with DIT_HEAD, DEC_INPUT and the decoder blocks after its blocks; with keep_blocks,
@@ -275,9 +276,10 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
         ins.wait, ins.signal = ("prev_fc2", c), ("head_all",)
         ins.step = g.num_layers // (g.norm_weight_vec.shape[0] // 2) - 1  # the last step's head table
         before.append(ins)
-    for m in range((rows + 127) // 128):
+    for m in range((rows + 127) // 128):  # 128 rows each, so two signal each 256-row decoder block
         ins = DecInput(128 * m)
-        ins.wait, ins.signal = ("head_all",), [("din", m), ("din_all",)]  # the first wave's row block m, the later waves
+        # the first wave's row block, then the later waves
+        ins.wait, ins.signal = ("head_all",), [("din", 128 * m // ROWS_PER_OP), ("din_all",)]
         before.append(ins)
     nslots, L = g.layer_nslots, g.num_layers
     base = g.slot_end  # the blocks' and heads' slots come first
@@ -298,7 +300,7 @@ def append_decoder(g, head: Head, din: DecoderInput, dec_weights: dict, dec_eps,
         else:  # row block m once the wave before is done with its rows, and all of dec_x is written
             last = (dec_blocks - 1) * prev["per_block"]
             wait_ext = {("prev_wave", m): (prev[("dec_w2", 0, m)][0] + last, prev[("dec_w2", 0, m)][1])
-                        for m in range((wrows + 127) // 128) if ("dec_w2", 0, m) in prev}
+                        for m in range((wrows + ROWS_PER_OP - 1) // ROWS_PER_OP) if ("dec_w2", 0, m) in prev}
             rows_w, n = decoder_rows(g, min(wave, tiles - t0), tokens, dec_blocks, *dec_eps, rq_rows=rq_rows,
                                      first_wait=lambda m: ("prev_wave", m), first_wait2=("din_all",), mode=mode,
                                      cost=dcost, slot_ready={name: 0.0 for name in [*wait_ext, ("din_all",)]},

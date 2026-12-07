@@ -10,13 +10,18 @@ from instructions import (DEC_H, DEC_O, DEC_OUT, DEC_QKV, DEC_W1, DEC_W2, DEC_X_
 from scheduler import (INTS_PER_INSTRUCTION, SIGNAL_SLOT2_WORD, SIGNAL_SLOT_WORD, WAIT2_SLOT_WORD, DAG_Node, Schedule,
                        serialize_and_pad, signal_names, simulate_assign)
 
-ROWS_PER_OP, QROWS, H, F = 128, 128, 2048, 8192
+ROWS_PER_OP, RQ_ROWS, QROWS, H, F = 256, 128, 128, 2048, 8192  # gemm row tile (a row block), rows per rowquant
+
+# the decoder's queues: round robin puts the 16 w2 tiles of a row block on neighboring SMs at the same depth, so they
+# run together and share their 2 MB of int8 rows in L2; at 84 tiles the simulated queues made w2 40% slower
+DEC_MODE = "rr"
 
 # ms of work per instruction, measured on the 26 blocks of a 12-tile call in one launch: rowquants per 128 rows by
-# source, gemms by linear, attention per 128 query rows of a head; only the ratios matter to simulate_assign
-DEC_COSTS = {("rowquant", DEC_X_NORM1): 0.166, ("rowquant", DEC_O): 0.119, ("rowquant", DEC_X_NORM2): 0.170,
-             ("rowquant", DEC_H): 0.446, ("gemm", DEC_QKV): 0.0232, ("gemm", DEC_OUT): 0.039,
-             ("gemm", DEC_W1): 0.0236, ("gemm", DEC_W2): 0.0838, ("attn", None): 0.0465}
+# source, gemms per 256 x 128 tile by linear, attention per 128 query rows of a head; only the ratios matter to
+# simulate_assign
+DEC_COSTS = {("rowquant", DEC_X_NORM1): 0.132, ("rowquant", DEC_O): 0.083, ("rowquant", DEC_X_NORM2): 0.139,
+             ("rowquant", DEC_H): 0.308, ("gemm", DEC_QKV): 0.0416, ("gemm", DEC_OUT): 0.0444,
+             ("gemm", DEC_W1): 0.0420, ("gemm", DEC_W2): 0.1441, ("attn", None): 0.0364}
 
 
 def cost_key(ins):
@@ -30,9 +35,9 @@ def cost_key(ins):
 
 
 def dec_cost(costs: dict | None = None):
-    """a rowquant on fewer than 128 rows costs its share"""
+    """a rowquant on fewer than RQ_ROWS rows costs its share"""
     table = costs or DEC_COSTS
-    return lambda ins: table.get(cost_key(ins), 0.0) * (ins.rows / ROWS_PER_OP if isinstance(ins, DecRowquant) else 1)
+    return lambda ins: table.get(cost_key(ins), 0.0) * (ins.rows / RQ_ROWS if isinstance(ins, DecRowquant) else 1)
 
 
 def assign(schedule: Schedule, mode: str = "sim", costs: dict | None = None):
@@ -53,7 +58,7 @@ def deps(ins, wait=None, signal=None):
     return ins
 
 
-def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block=0, rq_rows=ROWS_PER_OP, first_wait=None,
+def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block=0, rq_rows=RQ_ROWS, first_wait=None,
                      first_wait2=None, x_row0=0):
     # blocks first_block.. on tiles x tokens rows; a wait is for every instruction that signals the slot
     # rq_rows: rows per rowquant; first_wait(m) and first_wait2: what block 0's row block m waits on; a later first_block
@@ -111,8 +116,8 @@ def decoder_schedule(globs, tiles, tokens, blocks, norm_eps, qk_eps, first_block
     return Schedule(globs, nodes, DAG_Node(NoOp(), []))
 
 
-def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=ROWS_PER_OP, before=(), first_wait=None,
-                 mode="sim", costs=None, cost=None, start=None, slot_ready=None, slot_base=0, ext_slots=None,
+def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=RQ_ROWS, before=(), first_wait=None,
+                 mode=DEC_MODE, costs=None, cost=None, start=None, slot_ready=None, slot_base=0, ext_slots=None,
                  first_wait2=None, x_row0=0, out_slots=None):
     """each SM's [n, 16] rows for `before` and the decoder blocks: blocks 0 and 1 scheduled, block 1 copied for the
     rest; ext_slots {name: (id, count)} outside these instructions; returns the rows and the slots used. With
@@ -165,7 +170,9 @@ def decoder_rows(globs, tiles, tokens, blocks, norm_eps, qk_eps, rq_rows=ROWS_PE
     for s in range(sms):
         parts = [rows0[s]]
         for b in range(1, blocks):
-            parts.append(rows1[s] if b == 1 else _patch_block(rows1[s], b, nb, norm_eps, qk_eps))
+            # round robin: block b starts on the SM after block b - 1's last, as one round robin over all blocks would
+            src = (s - len(part0) - (b - 1) * len(part1)) % sms if mode == "rr" else s
+            parts.append(rows1[src] if b == 1 else _patch_block(rows1[src], b, nb, norm_eps, qk_eps))
         per_sm.append(torch.cat(parts))
     return per_sm, len(head) + nb * blocks
 

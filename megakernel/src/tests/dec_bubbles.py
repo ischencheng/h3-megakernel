@@ -90,9 +90,9 @@ def main():
         torch.cuda.synchronize()
         return g, launch
 
-    def copied(rq_rows=128):  # blocks 0 and 1 scheduled, the rest copied (decoder.decoder_rows), as the decoder runs
+    def copied(mode, rq_rows=128):  # blocks 0 and 1 scheduled, the rest copied (decoder.decoder_rows), as it runs
         g = H3Globals(device=dev, **w, **dec.buffers(dev, x0, angle))
-        set_queues(g, *decoder_rows(g, tiles, dec.TOKENS, blocks, *eps, rq_rows=rq_rows))
+        set_queues(g, *decoder_rows(g, tiles, dec.TOKENS, blocks, *eps, rq_rows=rq_rows, mode=mode))
 
         def launch():
             g.dec_x.copy_(x0)
@@ -102,7 +102,8 @@ def main():
         return g, launch
 
     arms = {"rr": make("rr"), "sim": make("sim"), "sim, rowquant 64 rows": make("sim", rq_rows=64),
-            "sim, rowquant 32 rows": make("sim", rq_rows=32), "sim, blocks copied": copied()}
+            "sim, rowquant 32 rows": make("sim", rq_rows=32), "sim, blocks copied": copied("sim"),
+            "rr, blocks copied": copied("rr")}
     ref = arms["rr"][0].dec_x.clone()
     ok = all(torch.equal(g.dec_x, ref) for g, _ in arms.values()) and bool(torch.isfinite(ref).all())
     print(f"{tiles} tiles x {dec.TOKENS} tokens, {blocks} blocks in one launch: dec_x the same: {ok}  "
