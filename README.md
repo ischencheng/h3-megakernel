@@ -6,6 +6,8 @@ University of Pennsylvania, CIS 5650: GPU Programming and Architecture, Final Pr
 
 For information on how to run the project, please see [QUICKSTART.md](QUICKSTART.md).
 
+To view our final presentation, please access it at [this link](https://docs.google.com/presentation/d/1qkB8dNMP_dhKAy-eE89LiN7Nze2jPTD7Db4z1O6vhkE/edit?usp=sharing) (for a version with video media preserved)
+
 See more detailed explanation and motivations below the following graphs
 
 ### Our megakernel serves FastH3 8-Step NVFP4 34% faster than [FastVideo](https://github.com/hao-ai-lab/FastVideo)
