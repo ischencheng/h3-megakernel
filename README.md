@@ -111,13 +111,6 @@ The project on aggregate consists of many pieces of the above two components tog
 
 ![](img/final_chart/stacked_total.png)
 
-One diffusion transformer (DiT) block at 1344x768, one row per SM. FastVideo runs 106 kernels one after another, while our block runs as instructions inside a single launch.
-
-A key result was that running operations together as a megakernel allowed for more fine grained control, with many benefits realized from fusing multiple operations and from overlap between operations, which is shown clearly in the below chart
-
-
-One video decoder block at 1344x768, one row per SM. Most of our idle time is at the very end, where SMs that finished early wait for the slowest one.
-
 
 ![](img/final_chart/cumulative_block_final.png)
 The final DiT block takes 41.4 ms against FastVideo's 64.7 ms, and every stage except the out projection is faster.
